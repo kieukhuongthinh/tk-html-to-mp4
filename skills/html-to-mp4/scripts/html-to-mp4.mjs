@@ -37,7 +37,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url)), RENDERER = path.join(
 export const SPEC = JSON.parse(fs.readFileSync(path.join(HERE, 'video-spec.json'), 'utf8'));
 const SUPPORT = 'html-to-mp4 is free. If it saves you time, you can support it: https://buymeacoffee.com/kieukhuongthinh or https://paypal.me/kieukhuongthinh';
 const ENCODER = { mp3: 'libmp3lame', aac: 'aac' };
-const NEEDS_GPU = 3;     // the exit code of a page with webgl: true under --no-gpu
+export const NEEDS_GPU = 3;     // the exit code of a page with webgl: true under --no-gpu
 const PART_S = 4;        // seconds of video in a part
 const WORKER_GB = 1.4;   // RAM of one worker, its ffmpeg included (0.9 measured, and room for heavier pages)
 
@@ -116,8 +116,9 @@ function start(bin, job, on) {
   });
 }
 
-async function main() {
-  const { values: o, positionals } = parseArgs({ allowPositionals: true, options: {
+/** The command. Resolves to its exit code, or throws; `args` is what follows the script on the command line. */
+export async function main(args = process.argv.slice(2)) {
+  const { values: o, positionals } = parseArgs({ args, allowPositionals: true, options: {
     name: { type: 'string' }, audio: { type: 'string' }, final: { type: 'boolean' }, version: { type: 'string' }, spec: { type: 'string' }, 'no-gpu': { type: 'boolean' }, query: { type: 'string' }, scale: { type: 'string' },
     from: { type: 'string' }, to: { type: 'string' }, workers: { type: 'string' }, 'keep-parts': { type: 'boolean' } } });
   const [page, dir] = positionals;
