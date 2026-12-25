@@ -1,0 +1,8 @@
+{
+  "name": "html-to-mp4-renderer",
+  "private": true,
+  "description": "The pinned Electron that html-to-mp4.mjs draws pages with. The script installs it once per machine, outside this folder.",
+  "dependencies": {
+    "electron": "45.0.0"
+  }
+}

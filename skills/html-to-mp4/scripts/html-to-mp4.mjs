@@ -1,0 +1,188 @@
+#!/usr/bin/env node
+// Turn an HTML page into an mp4, without taking screenshots.
+//
+//   node html-to-mp4.mjs <page.html> <folder> --name <name> [--audio <mix.wav>] [--final] [--version <n>]
+//        [--query <a=1&b=2>] [--scale <n>] [--from <s>] [--to <s>] [--workers <n>] [--spec <file>] [--no-gpu] [--keep-parts]
+//
+// A draft is the default, small and quick to look at: <folder>/<name>-draft-v<n>.mp4. --final writes
+// <name>-final-v<n>.mp4 at full size; --scale 2 doubles that (4K). n is the next free number, so nothing is overwritten.
+// Sizes, frame rates and encoder settings are in video-spec.json; --spec takes another file of the same shape, which may
+// also fix the long side ("long") and a final's loudness ("lufs", "lufsTolerance", "truePeak"). The file is checked at
+// the end, and the command exits 1 when it is not what was asked for. --from and --to export a stretch, in seconds;
+// --audio is then cut to it.
+//
+// The page draws, and nothing else. It defines:
+//     window.video = { duration, width, height, fps, webgl }
+//                       the length in seconds, the frame in CSS px (default 1080 x 1920; a page laid out at 432 x 768 is
+//                       drawn at 2.5), the final's frame rate (default 30), and webgl: true when it draws with WebGL
+//     window.seek(t)    draws the moment t, in seconds; it may return a promise. It is called with rising times, starting
+//                       anywhere, and the picture depends on t alone, never on a clock, on chance or on the frame before
+//     window.ready      optional, a promise: fonts and pictures are loaded
+// Pictures in <img> are waited for at every frame; a picture used in CSS has to be loaded before window.ready.
+// The page's window is a little taller than the frame: lay out in px of the frame, not in vh or from the window's bottom.
+//
+// Drawing runs on the CPU, within a budget all exports on the machine share (budget.mjs). A page with webgl: true draws
+// on the GPU; --no-gpu refuses it with exit code 3. Drawn on the CPU, the same page gives the same file on every run on
+// one machine, however many workers draw it: the video is cut into parts of a fixed length, not by the worker.
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { SLOTS, releaseSlots, takeSlots, watchMachine } from './budget.mjs';
+import { check, probe } from './check.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url)), RENDERER = path.join(HERE, 'renderer');
+export const SPEC = JSON.parse(fs.readFileSync(path.join(HERE, 'video-spec.json'), 'utf8'));
+const SUPPORT = 'html-to-mp4 is free. If it saves you time, you can support it: https://buymeacoffee.com/kieukhuongthinh or https://paypal.me/kieukhuongthinh';
+const ENCODER = { mp3: 'libmp3lame', aac: 'aac' };
+const NEEDS_GPU = 3;     // the exit code of a page with webgl: true under --no-gpu
+const PART_S = 4;        // seconds of video in a part
+const WORKER_GB = 1.4;   // RAM of one worker, its ffmpeg included (0.9 measured, and room for heavier pages)
+
+/** The output of a page: its size, the scale it is drawn at, and its frame rate. Throws when the spec has no such file. */
+export function plan(video, kind, multiple = 1, spec = SPEC) {
+  const { duration, width = 1080, height = 1920, fps = 30 } = video ?? {}, s = spec[kind];
+  if (!(duration > 0)) throw new Error('window.video.duration is missing: the page says how long the video is, in seconds');
+  if (multiple !== 1 && (kind !== 'final' || !Number.isInteger(multiple) || multiple < 1)) throw new Error('--scale is a whole number, for a final');
+  const scale = s.short * multiple / Math.min(width, height), even = (n) => 2 * Math.round(n / 2 - 1e-6);
+  const w = even(width * scale), h = even(height * scale);
+  if (s.long && Math.abs(Math.max(w, h) - s.long * multiple) > 1) throw new Error(`the page is ${width}x${height}, which does not fit the ${kind}'s ${s.short}x${s.long}`);
+  const rate = kind === 'final' ? fps : s.fps[0];
+  if (!s.fps.includes(rate)) throw new Error(`fps ${rate} in window.video: a ${kind} runs at ${s.fps.join(' or ')}`);
+  return { width, height, w, h, scale, fps: rate, duration };
+}
+
+/** Frames [from, to) cut into parts of a fixed length, counted from the video's start. */
+export function parts(from, to, fps) {
+  const step = PART_S * fps, out = [];
+  for (let a = from; a < to;) {
+    const b = Math.min(to, (Math.floor(a / step) + 1) * step);
+    out.push({ from: a, to: b });
+    a = b;
+  }
+  return out;
+}
+
+export function nextVersion(folder, stem) {
+  const names = fs.existsSync(folder) ? fs.readdirSync(folder) : [];
+  const found = names.filter((n) => n.startsWith(`${stem}-v`)).map((n) => parseInt(n.slice(stem.length + 2), 10)).filter(Number.isInteger);
+  return Math.max(0, ...found) + 1;
+}
+
+export function encodeArgs({ preset, crf }, { w, h }) {
+  return ['-vf', `scale=${w}:${h}:out_color_matrix=bt709:out_range=tv,format=yuv420p`, '-c:v', 'libx264', '-profile:v', 'high', '-preset', preset, '-crf', String(crf),
+    '-threads', '2', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv'];
+}
+
+/** The pinned Electron, installed once per machine from renderer/'s lockfile, outside the skill's folder. */
+function electron() {
+  const home = path.join(os.homedir(), '.local/share/html-to-mp4'), lock = 'package-lock.json';
+  const module = path.join(home, 'node_modules/electron');
+  const read = (folder) => fs.readFileSync(path.join(folder, lock), 'utf8').replaceAll('\r\n', '\n'); // git may change the line ends
+  const same = () => { try { return read(home) === read(RENDERER); } catch { return false; } };
+  const binary = () => { try { return path.join(module, 'dist', fs.readFileSync(path.join(module, 'path.txt'), 'utf8').trim()); } catch { return null; } };
+  if (same() && binary() && fs.existsSync(binary())) return binary();
+  console.log(`installing Electron into ${home} (about 160 MB, once per machine)`);
+  fs.mkdirSync(home, { recursive: true });
+  for (const f of ['package.json', lock]) fs.copyFileSync(path.join(RENDERER, f), path.join(home, f));
+  try {
+    execFileSync('npm ci --ignore-scripts --no-audit --no-fund', { cwd: home, stdio: ['ignore', 'ignore', 'inherit'], shell: true });
+    execFileSync(process.execPath, [path.join(module, 'install.js')], { cwd: home, stdio: 'inherit' });
+  } catch (e) {
+    fs.rmSync(path.join(home, lock), { force: true });
+    throw new Error(`Electron could not be installed: ${e.message}`);
+  }
+  console.log(SUPPORT);
+  return binary();
+}
+
+const running = new Set();
+function kill(child) {
+  if (child.exitCode !== null || !child.pid) return;
+  if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+  else child.kill('SIGKILL');
+}
+
+/** Starts one Electron on a job; `on` gets its messages. The promise settles when it ends, and fails when it failed. */
+function start(bin, job, on) {
+  const child = spawn(bin, [path.join(RENDERER, 'worker.cjs')], { env: { ...process.env, PAGE_JOB: JSON.stringify(job) }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
+  running.add(child);
+  return new Promise((ok, no) => {
+    child.on('message', (m) => { if (m.error) no(new Error(m.error)); else on(m, child); });
+    child.on('error', no);
+    child.on('exit', (code) => { running.delete(child); if (code === 0) ok(); else no(new Error(`the page's renderer stopped (exit ${code})`)); });
+  });
+}
+
+async function main() {
+  const { values: o, positionals } = parseArgs({ allowPositionals: true, options: {
+    name: { type: 'string' }, audio: { type: 'string' }, final: { type: 'boolean' }, version: { type: 'string' }, spec: { type: 'string' }, 'no-gpu': { type: 'boolean' }, query: { type: 'string' }, scale: { type: 'string' },
+    from: { type: 'string' }, to: { type: 'string' }, workers: { type: 'string' }, 'keep-parts': { type: 'boolean' } } });
+  const [page, dir] = positionals;
+  if (!page || !dir || !o.name) throw new Error('usage: node html-to-mp4.mjs <page.html> <folder> --name <name> [--audio <mix.wav>] [--final]');
+  for (const tool of ['ffmpeg', 'ffprobe']) if (spawnSync(tool, ['-version'], { stdio: 'ignore', windowsHide: true }).error) throw new Error(`${tool} is not on the PATH: install ffmpeg first (https://ffmpeg.org/download.html)`);
+  if (!fs.existsSync(page)) throw new Error(`no page ${page}`);
+  if (o.audio && !fs.existsSync(o.audio)) throw new Error(`no audio file ${o.audio}`);
+  const spec = o.spec ? JSON.parse(fs.readFileSync(o.spec, 'utf8')) : SPEC;
+  const kind = o.final ? 'final' : 'draft', folder = path.resolve(dir), stem = `${o.name}-${kind}`, t0 = Date.now();
+  const url = pathToFileURL(path.resolve(page)).href + (o.query ? `?${o.query}` : '');
+  const out = path.join(folder, `${stem}-v${o.version ?? nextVersion(folder, stem)}.mp4`);
+  if (fs.existsSync(out)) throw new Error(`${out} exists: give the new version a new number`);
+  fs.mkdirSync(folder, { recursive: true });
+  const bin = electron(), work = fs.mkdtempSync(path.join(os.tmpdir(), 'html-to-mp4-'));
+  let unwatch = () => {}, want;
+  const cleanup = () => {
+    unwatch();
+    for (const c of running) kill(c);
+    releaseSlots();
+    if (o['keep-parts']) { console.log(`parts kept in ${work}`); return; }
+    try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { console.log(`left behind: ${work}`); }
+  };
+  for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { console.log(`stopped (${s})`); cleanup(); process.exit(130); });
+  try {
+    // the page says its own size and length, and the scale has to be set before it is opened to be drawn
+    let video;
+    await start(bin, { url, width: 1080, height: 1920, scale: 1, probe: true, gpu: false, profile: path.join(work, 'probe') }, (m) => { if ('video' in m) video = m.video; });
+    const p = plan(video, kind, Number(o.scale ?? 1), spec);
+    if (video.webgl && o['no-gpu']) throw Object.assign(new Error('the page draws with WebGL (webgl: true), and --no-gpu was given'), { code: NEEDS_GPU });
+    const last = Math.round(p.duration * p.fps), at = (s, d) => s === undefined ? d : Math.min(last, Math.max(0, Math.round(Number(s) * p.fps)));
+    const from = at(o.from, 0), to = at(o.to, last);
+    if (!(to > from)) throw new Error('nothing to export between --from and --to');
+    const todo = parts(from, to, p.fps).map((x, index) => ({ ...x, index, out: path.join(work, `part-${index}.mp4`) })), files = todo.map((x) => x.out);
+
+    const n = await takeSlots(Math.min(Number(o.workers ?? SLOTS), todo.length), WORKER_GB);
+    const notes = new Set(), note = (text) => { if (!notes.has(text)) { notes.add(text); console.log(text); } };
+    let stop;
+    const stopped = new Promise((_, no) => { stop = (why) => no(new Error(`render stopped: ${why}`)); });
+    unwatch = watchMachine(work, { stop, pause: (pause) => { for (const c of running) if (c.connected) c.send({ pause }); } });
+    const job = { url, width: p.width, height: p.height, scale: p.scale, fps: p.fps, gpu: !!video.webgl, encode: encodeArgs(spec[kind].x264, p) };
+    const heard = (m) => {
+      if (m.note) note(m.note);
+      if (m.late) note(`loaded during the video, so a frame may lack it: ${m.late}: load it before window.ready`);
+    };
+    const workers = Array.from({ length: n }, async () => {
+      for (let x; (x = todo.shift());) await start(bin, { ...job, ...x, profile: path.join(work, `profile-${x.index}`) }, heard);
+    });
+    await Promise.race([Promise.all(workers), stopped]);
+
+    const list = path.join(work, 'parts.txt'), silent = path.join(work, 'silent.mp4');
+    fs.writeFileSync(list, files.map((f) => `file '${path.basename(f)}'\n`).join(''));
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', silent]);
+    const got = Math.round(probe(silent).seconds * p.fps);
+    if (got !== to - from) throw new Error(`the parts join to ${got} frames, not ${to - from}`);
+    const seconds = (to - from) / p.fps, sound = o.audio ? spec[kind].audio : null;
+    if (sound) execFileSync('ffmpeg', ['-v', 'error', '-n', '-i', silent, '-ss', (from / p.fps).toFixed(6), '-i', path.resolve(o.audio), '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy',
+      '-c:a', ENCODER[sound], '-b:a', '192k', '-ar', '48000', '-t', seconds.toFixed(6), '-movflags', '+faststart', out], { stdio: ['ignore', 'ignore', 'inherit'] });
+    else fs.copyFileSync(silent, out);
+    want = { w: p.w, h: p.h, fps: p.fps, seconds, audio: sound };
+    console.log(`${to - from} frames, ${n} worker${n > 1 ? 's' : ''}, ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+  } finally { cleanup(); }
+  const whole = o.from === undefined && o.to === undefined; // a stretch is not as loud as the video it is cut from
+  return check(out, want, whole ? spec[kind] : {}) ? 0 : 1;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().then((code) => process.exit(code), (e) => { console.error(`html-to-mp4: ${e.message}`); process.exit(e.code === NEEDS_GPU ? NEEDS_GPU : 1); });
+}

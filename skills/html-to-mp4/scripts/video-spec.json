@@ -1,0 +1,4 @@
+{
+  "draft": { "short": 480, "fps": [15], "audio": "mp3", "x264": { "preset": "veryfast", "crf": 21 } },
+  "final": { "short": 1080, "fps": [24, 25, 30, 50, 60], "audio": "aac", "x264": { "preset": "slow", "crf": 17 } }
+}
