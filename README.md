@@ -10,7 +10,7 @@ npx skills add kieukhuongthinh/tk-html-to-mp4
 
 ## Why not screenshots
 
-The usual way opens the page in Playwright or Puppeteer and, for every frame, takes a screenshot. The browser packs that picture into a PNG, sends it over, and ffmpeg unpacks it again. Most of the time goes into packing and unpacking.
+A common way opens the page in Playwright or Puppeteer and, for every frame, takes a screenshot. The browser packs that picture into a PNG or a JPEG, sends it over, and ffmpeg unpacks it again. On the page measured below, that takes most of the time.
 
 ```text
 Screenshots:   draw → pack as PNG → send → unpack → encode
@@ -20,6 +20,26 @@ This tool:     draw ────────────────────
 This tool draws the page offscreen in Electron and hands Chromium's raw pixels straight to ffmpeg, from several processes at once.
 
 It also checks each frame. Chromium repeats or skips paints when the machine is busy, so every frame carries its number in a strip just below the picture, and only the bitmap with the right number goes into the video. No frame comes out late, twice or half drawn.
+
+## How much faster
+
+The same 10 seconds of the same page (illustrations moved with CSS and JavaScript), 1080 × 1920 at 30 fps, 300 frames:
+
+| Way | Time | |
+|---|---:|---:|
+| Playwright, one PNG screenshot per frame | 3 min 10 s | |
+| This tool, one process | 49 s | 3.9× faster |
+| This tool, three processes (what it chose on this laptop) | 23 s | 8.1× faster |
+
+Where one frame's time goes with screenshots:
+
+| Step | Time |
+|---|---:|
+| Draw | 37 ms |
+| **Take the screenshot** | **597 ms** |
+| Encode | 26 ms |
+
+Each time is the median of four runs on a quiet machine: a Windows 11 laptop with an AMD Ryzen 7 250 (8 cores), no GPU encoding. The last line of the first table compares three processes with one, so part of that gain comes from working in parallel. This is one page on one laptop, against a plain screenshot loop: a loop with several browsers, JPEG pictures or a lighter page should come closer, and other renderers were not measured. Time your own page before you decide.
 
 ## Try it
 
