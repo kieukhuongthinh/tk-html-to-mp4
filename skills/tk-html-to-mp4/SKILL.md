@@ -1,5 +1,5 @@
 ---
-name: html-to-mp4
+name: tk-html-to-mp4
 description: "Export a video drawn as an HTML page (CSS, SVG, canvas or WebGL) to an MP4 with one command, without taking a screenshot of every frame. Use when a web animation, motion graphic or HTML scene has to become a video file, when rendering a page with Playwright or Puppeteer screenshots is slow, or when exported frames come out late, repeated or missing a picture. Not for recording a live website or a user's screen, or for pages that play a <video>."
 license: MIT
 compatibility: "Node 20.11 or later and ffmpeg on the PATH; about 160 MB for Electron, installed once on the first run. Tested on Windows 11"

@@ -5,7 +5,7 @@ Draw a video as a web page, then turn it into an MP4 with one command. No screen
 It is an agent skill, so your coding agent can write the page and export it, and a plain Node script you can run yourself.
 
 ```bash
-npx skills add kieukhuongthinh/html-to-mp4-skill
+npx skills add kieukhuongthinh/tk-html-to-mp4
 ```
 
 ## Why not screenshots
@@ -26,14 +26,14 @@ It also checks each frame. Chromium repeats or skips paints when the machine is 
 You need [Node](https://nodejs.org) 20.11 or later and [ffmpeg](https://ffmpeg.org/download.html) on your PATH.
 
 ```bash
-git clone https://github.com/kieukhuongthinh/html-to-mp4-skill.git
-cd html-to-mp4-skill
-node skills/html-to-mp4/scripts/html-to-mp4.mjs skills/html-to-mp4/assets/example.html out --name example
+git clone https://github.com/kieukhuongthinh/tk-html-to-mp4.git
+cd tk-html-to-mp4
+node skills/tk-html-to-mp4/scripts/html-to-mp4.mjs skills/tk-html-to-mp4/assets/example.html out --name example
 ```
 
 The first run installs Electron (about 160 MB, once per machine). The video lands in `out/example-draft-v1.mp4`. Add `--final` for full size.
 
-With an agent, install the skill and ask, for example: *"Make a 6-second title animation as an HTML page and export it to MP4 with html-to-mp4."*
+With an agent, install the skill and ask, for example: *"Make a 6-second title animation as an HTML page and export it to MP4 with tk-html-to-mp4."*
 
 ## What your page needs
 
@@ -45,7 +45,7 @@ With an agent, install the skill and ask, for example: *"Make a 6-second title a
 </script>
 ```
 
-That is all. [`example.html`](skills/html-to-mp4/assets/example.html) is a page to start from; it also plays in a browser. [`SKILL.md`](skills/html-to-mp4/SKILL.md) lists every option and shows how to turn CSS, GSAP, Three.js and Lottie animations into `seek(t)`.
+That is all. [`example.html`](skills/tk-html-to-mp4/assets/example.html) is a page to start from; it also plays in a browser. [`SKILL.md`](skills/tk-html-to-mp4/SKILL.md) lists every option and shows how to turn CSS, GSAP, Three.js and Lottie animations into `seek(t)`.
 
 ## Good to know
 

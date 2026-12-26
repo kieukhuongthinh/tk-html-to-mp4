@@ -1,5 +1,5 @@
 // html-to-mp4.mjs, end to end on tests/pages/clock.html, whose every frame says its own number.
-//   node --test skills/html-to-mp4/scripts/tests/html-to-mp4.test.mjs
+//   node --test skills/tk-html-to-mp4/scripts/tests/html-to-mp4.test.mjs
 // Needs ffmpeg; the first run on a machine installs Electron. No GPU.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
