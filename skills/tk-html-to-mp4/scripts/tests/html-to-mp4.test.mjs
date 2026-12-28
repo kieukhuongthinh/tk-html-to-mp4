@@ -10,7 +10,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { budgetOf, vmStatBytes, workersByRam } from '../budget.mjs';
 import { probe, problems } from '../check.mjs';
-import { SPEC, nextVersion, parts, plan } from '../html-to-mp4.mjs';
+import { SPEC, main, nextVersion, parts, plan } from '../html-to-mp4.mjs';
 
 const HERE = import.meta.dirname, EXPORT = path.join(HERE, '../html-to-mp4.mjs'), PAGE = path.join(HERE, 'pages/clock.html');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'html-to-mp4-test-'));
@@ -116,6 +116,27 @@ test('--no-gpu refuses a page that draws with WebGL, with an exit code of its ow
   const r = run('--name', 'wrong-webgl', '--query', 'break=webgl&duration=2', '--no-gpu');
   assert.equal(r.code, 3, r.text);
   assert.match(r.text, /--no-gpu was given/);
+});
+
+test('another source of pictures goes through the same command', async () => {
+  const file = path.join(dir, 'source.txt'), drawn = [];
+  fs.writeFileSync(file, 'read by the source below, not by the command');
+  let stopped = false;
+  const open = async (asked) => {
+    assert.equal(asked.file, file);
+    assert.equal(asked.kind, 'draft');
+    return {
+      video: { duration: 9, width: 1080, height: 1920 }, workerGB: 0.1, perSlot: 2,
+      draw: async ({ w, h, fps, from, to, index, out, encode }) => {
+        drawn[index] = [from, to];
+        execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `testsrc=s=${w}x${h}:r=${fps}`, '-frames:v', String(to - from), ...encode, out]);
+      },
+      pause() {}, stop() { stopped = true; },
+    };
+  };
+  assert.equal(await main([file, dir, '--name', 'source'], open), 0);
+  assert.deepEqual(drawn, [[0, 60], [60, 120], [120, 135]]);
+  assert.ok(stopped);
 });
 
 test('nothing is left behind', () => {

@@ -30,7 +30,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { SLOTS, releaseSlots, takeSlots, watchMachine } from './budget.mjs';
+import { SLOTS, freeGB, releaseSlots, takeSlots, watchMachine, workersByRam } from './budget.mjs';
 import { check, probe } from './check.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)), RENDERER = path.join(HERE, 'renderer');
@@ -98,15 +98,15 @@ function electron() {
   return binary();
 }
 
-const running = new Set();
-function kill(child) {
+/** Ends a process and what it started. */
+export function kill(child) {
   if (child.exitCode !== null || !child.pid) return;
   if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
   else child.kill('SIGKILL');
 }
 
 /** Starts one Electron on a job; `on` gets its messages. The promise settles when it ends, and fails when it failed. */
-function start(bin, job, on) {
+function start(bin, job, on, running) {
   const child = spawn(bin, [path.join(RENDERER, 'worker.cjs')], { env: { ...process.env, PAGE_JOB: JSON.stringify(job) }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
   running.add(child);
   return new Promise((ok, no) => {
@@ -116,8 +116,34 @@ function start(bin, job, on) {
   });
 }
 
+/**
+ * An HTML page as the source of a video's pictures. main() takes any source: it says the video's numbers and draws one
+ * part into a file, and main() does the rest (the budget, the parts, the join, the sound, the check). `open` gets
+ * { file, kind, query, work, note } and resolves to
+ *     { video, workerGB, perSlot, draw({ from, to, index, out, encode, ...plan }), pause(on), stop() }
+ * video is window.video's object; workerGB the RAM of drawing one part, its encoder included; perSlot how many parts one
+ * slot (four threads) may draw at a time while the RAM allows it, 1 when left out; stop() ends every process it started.
+ */
+export async function openPage({ file, query, work, note }) {
+  const url = pathToFileURL(file).href + (query ? `?${query}` : ''), bin = electron(), running = new Set();
+  // the page says its own size and length, and the scale has to be set before it is opened to be drawn
+  let video;
+  await start(bin, { url, width: 1080, height: 1920, scale: 1, probe: true, gpu: false, profile: path.join(work, 'probe') }, (m) => { if ('video' in m) video = m.video; }, running);
+  const heard = (m) => {
+    if (m.note) note(m.note);
+    if (m.late) note(`loaded during the video, so a frame may lack it: ${m.late}: load it before window.ready`);
+  };
+  return {
+    video, workerGB: WORKER_GB,
+    draw: ({ width, height, scale, fps, from, to, index, out, encode }) => start(bin,
+      { url, width, height, scale, fps, gpu: !!video.webgl, encode, from, to, out, profile: path.join(work, `profile-${index}`) }, heard, running),
+    pause: (pause) => { for (const c of running) if (c.connected) c.send({ pause }); },
+    stop: () => { for (const c of running) kill(c); },
+  };
+}
+
 /** The command. Resolves to its exit code, or throws; `args` is what follows the script on the command line. */
-export async function main(args = process.argv.slice(2)) {
+export async function main(args = process.argv.slice(2), open = openPage) {
   const { values: o, positionals } = parseArgs({ args, allowPositionals: true, options: {
     name: { type: 'string' }, audio: { type: 'string' }, final: { type: 'boolean' }, version: { type: 'string' }, spec: { type: 'string' }, 'no-gpu': { type: 'boolean' }, query: { type: 'string' }, scale: { type: 'string' },
     from: { type: 'string' }, to: { type: 'string' }, workers: { type: 'string' }, 'keep-parts': { type: 'boolean' } } });
@@ -128,24 +154,23 @@ export async function main(args = process.argv.slice(2)) {
   if (o.audio && !fs.existsSync(o.audio)) throw new Error(`no audio file ${o.audio}`);
   const spec = o.spec ? JSON.parse(fs.readFileSync(o.spec, 'utf8')) : SPEC;
   const kind = o.final ? 'final' : 'draft', folder = path.resolve(dir), stem = `${o.name}-${kind}`, t0 = Date.now();
-  const url = pathToFileURL(path.resolve(page)).href + (o.query ? `?${o.query}` : '');
   const out = path.join(folder, `${stem}-v${o.version ?? nextVersion(folder, stem)}.mp4`);
   if (fs.existsSync(out)) throw new Error(`${out} exists: give the new version a new number`);
   fs.mkdirSync(folder, { recursive: true });
-  const bin = electron(), work = fs.mkdtempSync(path.join(os.tmpdir(), 'html-to-mp4-'));
-  let unwatch = () => {}, want;
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'html-to-mp4-'));
+  let unwatch = () => {}, source, want;
   const cleanup = () => {
     unwatch();
-    for (const c of running) kill(c);
+    source?.stop();
     releaseSlots();
     if (o['keep-parts']) { console.log(`parts kept in ${work}`); return; }
     try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { console.log(`left behind: ${work}`); }
   };
   for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { console.log(`stopped (${s})`); cleanup(); process.exit(130); });
   try {
-    // the page says its own size and length, and the scale has to be set before it is opened to be drawn
-    let video;
-    await start(bin, { url, width: 1080, height: 1920, scale: 1, probe: true, gpu: false, profile: path.join(work, 'probe') }, (m) => { if ('video' in m) video = m.video; });
+    const notes = new Set(), note = (text) => { if (!notes.has(text)) { notes.add(text); console.log(text); } };
+    source = await open({ file: path.resolve(page), kind, query: o.query, work, note });
+    const { video, perSlot = 1 } = source;
     const p = plan(video, kind, Number(o.scale ?? 1), spec);
     if (video.webgl && o['no-gpu']) throw Object.assign(new Error('the page draws with WebGL (webgl: true), and --no-gpu was given'), { code: NEEDS_GPU });
     const last = Math.round(p.duration * p.fps), at = (s, d) => s === undefined ? d : Math.min(last, Math.max(0, Math.round(Number(s) * p.fps)));
@@ -153,19 +178,13 @@ export async function main(args = process.argv.slice(2)) {
     if (!(to > from)) throw new Error('nothing to export between --from and --to');
     const todo = parts(from, to, p.fps).map((x, index) => ({ ...x, index, out: path.join(work, `part-${index}.mp4`) })), files = todo.map((x) => x.out);
 
-    const n = await takeSlots(Math.min(Number(o.workers ?? SLOTS), todo.length), WORKER_GB);
-    const notes = new Set(), note = (text) => { if (!notes.has(text)) { notes.add(text); console.log(text); } };
+    const slots = await takeSlots(Math.min(Number(o.workers ?? SLOTS), todo.length), source.workerGB);
+    const n = Math.min(Math.max(slots, Math.min(slots * perSlot, workersByRam(freeGB(), source.workerGB))), todo.length);
     let stop;
     const stopped = new Promise((_, no) => { stop = (why) => no(new Error(`render stopped: ${why}`)); });
-    unwatch = watchMachine(work, { stop, pause: (pause) => { for (const c of running) if (c.connected) c.send({ pause }); } });
-    const job = { url, width: p.width, height: p.height, scale: p.scale, fps: p.fps, gpu: !!video.webgl, encode: encodeArgs(spec[kind].x264, p) };
-    const heard = (m) => {
-      if (m.note) note(m.note);
-      if (m.late) note(`loaded during the video, so a frame may lack it: ${m.late}: load it before window.ready`);
-    };
-    const workers = Array.from({ length: n }, async () => {
-      for (let x; (x = todo.shift());) await start(bin, { ...job, ...x, profile: path.join(work, `profile-${x.index}`) }, heard);
-    });
+    unwatch = watchMachine(work, { stop, pause: source.pause });
+    const encode = encodeArgs(spec[kind].x264, p);
+    const workers = Array.from({ length: n }, async () => { for (let x; (x = todo.shift());) await source.draw({ ...p, ...x, encode }); });
     await Promise.race([Promise.all(workers), stopped]);
 
     const list = path.join(work, 'parts.txt'), silent = path.join(work, 'silent.mp4');
