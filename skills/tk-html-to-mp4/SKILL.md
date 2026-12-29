@@ -39,12 +39,13 @@ Start from `assets/example.html`, which has all three and also plays in a browse
 Run from this skill's folder, or give the script's full path:
 
 ```bash
-node scripts/html-to-mp4.mjs <page.html> <folder> --name <name>            # a small, quick draft
-node scripts/html-to-mp4.mjs <page.html> <folder> --name <name> --final    # full size
+node scripts/html-to-mp4.mjs <page.html> <folder>            # a small, quick draft
+node scripts/html-to-mp4.mjs <page.html> <folder> --final    # full size
 ```
 
 | Option | What it does |
 |---|---|
+| `--name <name>` | the video's name; the page's own name without it |
 | `--audio <file>` | puts a sound track under the video |
 | `--from <s>`, `--to <s>` | exports a stretch, for a check |
 | `--scale 2` | a final at twice the size (4K) |

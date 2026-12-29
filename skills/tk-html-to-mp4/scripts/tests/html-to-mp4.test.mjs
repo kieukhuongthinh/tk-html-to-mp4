@@ -137,6 +137,10 @@ test('another source of pictures goes through the same command', async () => {
   assert.equal(await main([file, dir, '--name', 'source'], open), 0);
   assert.deepEqual(drawn, [[0, 60], [60, 120], [120, 135]]);
   assert.ok(stopped);
+
+  const out = path.join(dir, 'unnamed');
+  assert.equal(await main([file, out], open), 0);
+  assert.deepEqual(fs.readdirSync(out), ['source-draft-v1.mp4'], 'without --name the video takes the name of its source');
 });
 
 test('nothing is left behind', () => {

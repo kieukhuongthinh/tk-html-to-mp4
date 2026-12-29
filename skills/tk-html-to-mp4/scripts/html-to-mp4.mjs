@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Turn an HTML page into an mp4, without taking screenshots.
 //
-//   node html-to-mp4.mjs <page.html> <folder> --name <name> [--audio <mix.wav>] [--final] [--version <n>]
+//   node html-to-mp4.mjs <page.html> <folder> [--name <name>] [--audio <mix.wav>] [--final] [--version <n>]
 //        [--query <a=1&b=2>] [--scale <n>] [--from <s>] [--to <s>] [--workers <n>] [--spec <file>] [--no-gpu] [--keep-parts]
 //
 // A draft is the default, small and quick to look at: <folder>/<name>-draft-v<n>.mp4. --final writes
-// <name>-final-v<n>.mp4 at full size; --scale 2 doubles that (4K). n is the next free number, so nothing is overwritten.
+// <name>-final-v<n>.mp4 at full size; --scale 2 doubles that (4K). n is the next free number, so nothing is overwritten. Without --name the video
+// takes the page's own name.
 // Sizes, frame rates and encoder settings are in video-spec.json; --spec takes another file of the same shape, which may
 // also fix the long side ("long") and a final's loudness ("lufs", "lufsTolerance", "truePeak"). The file is checked at
 // the end, and the command exits 1 when it is not what was asked for. --from and --to export a stretch, in seconds;
@@ -148,12 +149,12 @@ export async function main(args = process.argv.slice(2), open = openPage) {
     name: { type: 'string' }, audio: { type: 'string' }, final: { type: 'boolean' }, version: { type: 'string' }, spec: { type: 'string' }, 'no-gpu': { type: 'boolean' }, query: { type: 'string' }, scale: { type: 'string' },
     from: { type: 'string' }, to: { type: 'string' }, workers: { type: 'string' }, 'keep-parts': { type: 'boolean' } } });
   const [page, dir] = positionals;
-  if (!page || !dir || !o.name) throw new Error('usage: node html-to-mp4.mjs <page.html> <folder> --name <name> [--audio <mix.wav>] [--final]');
+  if (!page || !dir) throw new Error('usage: node html-to-mp4.mjs <page.html> <folder> [--name <name>] [--audio <mix.wav>] [--final]');
   for (const tool of ['ffmpeg', 'ffprobe']) if (spawnSync(tool, ['-version'], { stdio: 'ignore', windowsHide: true }).error) throw new Error(`${tool} is not on the PATH: install ffmpeg first (https://ffmpeg.org/download.html)`);
   if (!fs.existsSync(page)) throw new Error(`no page ${page}`);
   if (o.audio && !fs.existsSync(o.audio)) throw new Error(`no audio file ${o.audio}`);
   const spec = o.spec ? JSON.parse(fs.readFileSync(o.spec, 'utf8')) : SPEC;
-  const kind = o.final ? 'final' : 'draft', folder = path.resolve(dir), stem = `${o.name}-${kind}`, t0 = Date.now();
+  const kind = o.final ? 'final' : 'draft', folder = path.resolve(dir), stem = `${o.name || path.parse(page).name}-${kind}`, t0 = Date.now();
   const out = path.join(folder, `${stem}-v${o.version ?? nextVersion(folder, stem)}.mp4`);
   if (fs.existsSync(out)) throw new Error(`${out} exists: give the new version a new number`);
   fs.mkdirSync(folder, { recursive: true });

@@ -48,7 +48,7 @@ You need [Node](https://nodejs.org) 20.11 or later and [ffmpeg](https://ffmpeg.o
 ```bash
 git clone https://github.com/kieukhuongthinh/tk-html-to-mp4.git
 cd tk-html-to-mp4
-node skills/tk-html-to-mp4/scripts/html-to-mp4.mjs skills/tk-html-to-mp4/assets/example.html out --name example
+node skills/tk-html-to-mp4/scripts/html-to-mp4.mjs skills/tk-html-to-mp4/assets/example.html out
 ```
 
 The first run installs Electron (about 160 MB, once per machine). The video lands in `out/example-draft-v1.mp4`. Add `--final` for full size.
