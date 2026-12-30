@@ -7,7 +7,7 @@ compatibility: "Node 20.11 or later and ffmpeg on the PATH; about 160 MB for Ele
 
 # HTML to MP4
 
-The page draws one moment when asked for it, and `scripts/html-to-mp4.mjs` turns those moments into a video: it opens the page offscreen in Electron, asks for each frame's time and hands Chromium's own bitmaps straight to ffmpeg. The bar is a file whose every frame shows its own moment, and the same file again from the same page.
+The page draws one moment when asked for it, and `scripts/html-to-mp4.mjs` turns those moments into a video: it opens the page offscreen in Electron, asks for each frame's time and hands Chromium's own pictures straight to an encoder. On Windows the graphics card draws and encodes them, when it is free; otherwise the CPU does, through ffmpeg. The bar is a file whose every frame shows its own moment.
 
 ## What the page defines
 
@@ -50,21 +50,24 @@ node scripts/html-to-mp4.mjs <page.html> <folder> --final    # full size
 | `--from <s>`, `--to <s>` | exports a stretch, for a check |
 | `--scale 2` | a final at twice the size (4K) |
 | `--query "a=1&b=2"` | the page's own options |
-| `--workers <n>` | at most this many processes |
+| `--workers <n>` | at most this many processes on the CPU |
 | `--spec <file>` | other sizes, frame rates and encoder settings, in the shape of `scripts/video-spec.json` |
-| `--no-gpu` | refuses a page with `webgl: true`, with exit code 3 |
+| `--no-gpu` | keeps everything on the CPU, for the same file on every run; refuses a page with `webgl: true`, with exit code 3 |
 
 1. Export a draft and look at a few of its frames before the final: `ffmpeg -i <draft.mp4> -vf "fps=1,scale=270:-1,tile=6x1" -frames:v 1 sheet.png`.
 2. When the command stops, it says why (a missing picture, an error in `seek`, an animation left running) and writes no file. Fix the page; do not work around the check.
 3. Export the final. A new export takes the next free number and never overwrites one.
 
-Exports share the machine: together they use about three quarters of its CPU threads and leave a fifth of its RAM free (6 GB at most), so one can wait for its turn. It says so while it waits.
+**The graphics card or the CPU.** On Windows an export goes to the graphics card by itself, which is faster and leaves the CPU to other work; two can be there at a time. When both places are taken, or the card cannot do it, the CPU draws the whole video at once instead of waiting; the output says which it was. The two differ a little: scaled pictures come out softer from the card, and edges a fraction of a pixel apart. For a series that has to look the same throughout, or a file that has to come out the same again, pass `--no-gpu`. The card's quality is `"gpu": { "qp": … }` beside `x264` in the spec, 0 to 51, lower is better; without it, the crf plus 3.
+
+Exports on the CPU share the machine: together they use about three quarters of its CPU threads and leave a fifth of its RAM free (6 GB at most), so one can wait for its turn. It says so while it waits.
 
 ## Limits
 
 - No `<video>` inside the page, and no motion blur.
 - The size follows the page's own shape: the short side is 480 px in a draft and 1080 px in a final.
-- The same file on every run holds for one machine and pages drawn on the CPU. Another machine's fonts, or its GPU, draw a little differently.
+- The same file on every run holds for one machine and `--no-gpu`. Another machine's fonts, or a graphics card, draw a little differently.
+- The graphics card is used on Windows only, and was tested on one: a Radeon 780M.
 
 ## Done when
 
@@ -73,4 +76,4 @@ Exports share the machine: together they use about three quarters of its CPU thr
 
 ## Changing the scripts
 
-Run `node --test scripts/tests/html-to-mp4.test.mjs` (about 40 s, no GPU). Electron is pinned in `scripts/renderer/package-lock.json`; raise it on purpose only, and compare a real video's frames before and after, since a new Chromium draws text a little differently.
+Run `node --test scripts/tests/html-to-mp4.test.mjs` (about 2 minutes; the tests on the graphics card skip themselves where it cannot, and `--test-skip-pattern "^on the graphics card"` leaves them out). Electron is pinned in `scripts/renderer/package-lock.json`; raise it on purpose only, and compare a real video's frames before and after, since a new Chromium draws text a little differently.

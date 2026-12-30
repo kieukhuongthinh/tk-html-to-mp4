@@ -3,7 +3,8 @@
 // full CPU only slows it.
 //
 // The threads are shared through slots, one file per slot in ~/.render-slots holding its export's pid, so exports
-// started from different terminals or agent sessions wait for each other.
+// started from different terminals or agent sessions wait for each other. The graphics card has slots of its own, for the
+// few exports that may draw on it at a time; nobody waits for those, since the CPU can always do the work.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,6 +19,7 @@ export function budgetOf(threads, totalGB) {
 }
 export const BUDGET = budgetOf(os.cpus().length, os.totalmem() / GB);
 export const SLOTS = BUDGET.slots;
+export const GPU_SLOTS = 2; // two whole videos at once were drawn on one laptop's integrated card without slowing much
 const SLOT_DIR = process.env.RENDER_SLOTS_DIR || path.join(os.homedir(), '.render-slots');
 const mine = [];
 
@@ -32,16 +34,16 @@ export function freeGB() {
   return os.freemem() / GB;
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+export const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const held = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
 
 /** How many workers of `workerGB` each the free RAM allows above the floor. */
 export const workersByRam = (free, workerGB, floorGB = BUDGET.floorGB) => Math.max(0, Math.floor((free - floorGB) / workerGB));
 
-function grab(want) {
+function grab(want, kind = 'slot', slots = SLOTS) {
   fs.mkdirSync(SLOT_DIR, { recursive: true });
-  for (let i = 0; i < SLOTS && mine.length < want; i++) {
-    const f = path.join(SLOT_DIR, `slot-${i}`), owner = held(f);
+  for (let i = 0; i < slots && mine.length < want; i++) {
+    const f = path.join(SLOT_DIR, `${kind}-${i}`), owner = held(f);
     // a slot whose export is gone is free again
     if (owner !== null && !alive(Number(owner)) && held(f) === owner) fs.rmSync(f, { force: true });
     try { fs.writeFileSync(f, String(process.pid), { flag: 'wx' }); mine.push(f); } catch { /* another export holds it */ }
@@ -59,6 +61,9 @@ export async function takeSlots(want, workerGB, log = console.log) {
   }
 }
 
+/** Takes a slot of the graphics card when one is free and the RAM allows an export of `workerGB`, and says so. Never waits. */
+export const takeGpuSlot = (workerGB) => workersByRam(freeGB(), workerGB) > 0 && grab(1, 'gpu', GPU_SLOTS) > 0;
+
 export function releaseSlots() {
   for (const f of mine.splice(0)) if (held(f) === String(process.pid)) fs.rmSync(f, { force: true });
 }
@@ -68,10 +73,10 @@ export function releaseSlots() {
  * is back above the floor, and stop(reason) when it stays very short for 10 s or the disk is nearly full.
  * Returns the function that ends the watch.
  */
-export function watchMachine(folder, { pause, stop, log = console.log }) {
+export function watchMachine(folder, { pause, stop, log = console.log, ram = freeGB }) {
   let paused = false, lowSince = null;
   const timer = setInterval(() => {
-    const free = freeGB();
+    const free = ram();
     if (free < BUDGET.abortGB) {
       lowSince ??= Date.now();
       if (Date.now() - lowSince > 10_000) stop(`only ${free.toFixed(1)} GB of RAM free for 10 s`);

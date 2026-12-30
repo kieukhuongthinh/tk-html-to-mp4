@@ -17,7 +17,7 @@ Screenshots:   draw → pack as PNG → send → unpack → encode
 This tool:     draw ───────────────────────────────→ encode
 ```
 
-This tool draws the page offscreen in Electron and hands Chromium's raw pixels straight to ffmpeg, from several processes at once.
+This tool draws the page offscreen in Electron and hands Chromium's raw pixels straight to ffmpeg, from several processes at once. On Windows, when the graphics card is free, it does not even copy them: the card that drew a frame encodes it too.
 
 It also checks each frame. Chromium repeats or skips paints when the machine is busy, so every frame carries its number in a strip just below the picture, and only the bitmap with the right number goes into the video. No frame comes out late, twice or half drawn.
 
@@ -40,6 +40,17 @@ Where one frame's time goes with screenshots:
 | Encode | 26 ms |
 
 Each time is the median of four runs on a quiet machine: a Windows 11 laptop with an AMD Ryzen 7 250 (8 cores), no GPU encoding. The last line of the first table compares three processes with one, so part of that gain comes from working in parallel. This is one page on one laptop, against a plain screenshot loop: a loop with several browsers, JPEG pictures or a lighter page should come closer, and other renderers were not measured. Time your own page before you decide.
+
+On the graphics card the same laptop (its integrated Radeon 780M) exported whole films like this, one to three runs each:
+
+| Whole film | On the CPU | On the graphics card |
+|---|---:|---:|
+| Painted canvas film, 48 s | 99 s | 38–53 s |
+| Chat scenes in HTML and CSS, 61 s | 93–104 s | 46 s |
+| Canvas illustrations, 31 s | 69–77 s | 59 s |
+| The chat film and a 31 s motion graphic, exported at the same time | 124 s | 47 s |
+
+The gain is largest when several videos are exported at once, because the CPU stays free. In that last line the motion graphic was drawn on the card both times. If the card is taken or fails, the CPU draws the whole video instead.
 
 ## Try it
 
@@ -71,7 +82,8 @@ That is all. [`example.html`](skills/tk-html-to-mp4/assets/example.html) is a pa
 
 - Pages may read local files only, and run in Chromium's sandbox. Even so, export only pages you trust.
 - A `<video>` inside the page and motion blur are not supported.
-- It is tested on Windows 11. macOS and Linux should work but have not been tried; Linux without a screen probably needs `xvfb-run`.
+- Pictures scaled by the graphics card come out a little softer than from the CPU. `--no-gpu` keeps everything on the CPU.
+- It is tested on Windows 11, and the graphics card on one laptop. macOS and Linux draw on the CPU; they should work but have not been tried; Linux without a screen probably needs `xvfb-run`.
 
 ## Support
 
@@ -85,7 +97,7 @@ The tool is free. If it saves you time, you can buy me a coffee. Thank you!
 
 ## Credits
 
-The idea of feeding Chromium's frames straight to the encoder comes from [seek2mp4](https://github.com/TongDucThanhNam/seek2mp4) by Tống Đức Thành Nam. It has GPU encoding and motion blur, which this tool does not. The code here is written from scratch.
+The idea of feeding Chromium's frames straight to the encoder comes from [seek2mp4](https://github.com/TongDucThanhNam/seek2mp4) by Tống Đức Thành Nam. Keeping a frame on the graphics card from drawing to encoding is its idea too; here that is done with Electron and Chromium's own encoder, in plain JavaScript you can read. seek2mp4 has motion blur, which this tool does not. The code here is written from scratch.
 
 ## License
 

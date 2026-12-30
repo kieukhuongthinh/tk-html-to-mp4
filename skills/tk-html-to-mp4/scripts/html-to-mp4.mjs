@@ -22,16 +22,19 @@
 // Pictures in <img> are waited for at every frame; a picture used in CSS has to be loaded before window.ready.
 // The page's window is a little taller than the frame: lay out in px of the frame, not in vh or from the window's bottom.
 //
-// Drawing runs on the CPU, within a budget all exports on the machine share (budget.mjs). A page with webgl: true draws
-// on the GPU; --no-gpu refuses it with exit code 3. Drawn on the CPU, the same page gives the same file on every run on
-// one machine, however many workers draw it: the video is cut into parts of a fixed length, not by the worker.
+// On Windows a page is drawn and encoded on the graphics card, which leaves the CPU to your other work. When the card has
+// no slot free, has no encoder for the video or fails, the whole video is drawn on the CPU instead, by several processes
+// within a budget all exports on the machine share (budget.mjs); one video never mixes the two. --no-gpu keeps everything
+// on the CPU: then the same page gives the same file on every run on one machine, however many workers draw it, since the
+// video is cut into parts of a fixed length, not by the worker. A page with webgl: true needs the card either way, and
+// --no-gpu refuses it with exit code 3.
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { SLOTS, freeGB, releaseSlots, takeSlots, watchMachine, workersByRam } from './budget.mjs';
+import { SLOTS, alive, freeGB, releaseSlots, takeGpuSlot, takeSlots, watchMachine, workersByRam } from './budget.mjs';
 import { check, probe } from './check.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)), RENDERER = path.join(HERE, 'renderer');
@@ -40,7 +43,9 @@ const SUPPORT = 'html-to-mp4 is free. If it saves you time, you can support it: 
 const ENCODER = { mp3: 'libmp3lame', aac: 'aac' };
 export const NEEDS_GPU = 3;     // the exit code of a page with webgl: true under --no-gpu
 const PART_S = 4;        // seconds of video in a part
-const WORKER_GB = 1.4;   // RAM of one worker, its ffmpeg included (0.9 measured, and room for heavier pages)
+const WORKER_GB = 1.4;   // RAM of one worker, its ffmpeg included (0.9 measured, and room for heavier pages). An export on the
+                         // graphics card took 1 to 2 GB; it asks for the same, so it starts wherever one worker would
+const GPU_TRIES = 3;     // starts of the graphics card's renderer without a new part drawn, before the CPU takes over
 
 /** The output of a page: its size, the scale it is drawn at, and its frame rate. Throws when the spec has no such file. */
 export function plan(video, kind, multiple = 1, spec = SPEC) {
@@ -77,6 +82,34 @@ export function encodeArgs({ preset, crf }, { w, h }) {
     '-threads', '2', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv'];
 }
 
+/** The quantizer of the card's encoder, 0 to 51, lower is better: `gpu.qp` in the spec, or one that looks like its x264's crf. */
+export const gpuQuality = ({ gpu, x264 }) => gpu?.qp ?? x264.crf + 3;
+
+/** Draws `all` parts on the graphics card with `once(left, drawn)`, which starts its renderer on the parts left and calls
+ *  drawn(index) for each one done. After a failure of the card it is started again on what is left; it throws what failed
+ *  when that brings no new part GPU_TRIES times in a row, when the card cannot do it at all, or when the page is to blame. */
+export async function drawAgain(all, once, note) {
+  for (let left = all, tries = 0; left.length;) {
+    const before = left.length;
+    try { await once(left, (index) => { left = left.filter((x) => x.index !== index); }); }
+    catch (e) {
+      tries = left.length < before ? 1 : tries + 1;
+      if (e.gpu !== true || tries >= GPU_TRIES) throw e;
+      note(`the graphics card failed (${e.message}): starting it again`);
+      continue;
+    }
+    if (left.length) throw Object.assign(new Error('its renderer ended early'), { gpu: 'unable' });
+  }
+}
+
+/** Deletes the work folders of exports that are gone: one that failed on a busy machine may have left its own behind. */
+export function sweep(tmp = os.tmpdir()) {
+  for (const n of fs.readdirSync(tmp)) {
+    const pid = /^html-to-mp4-(\d+)-/.exec(n)?.[1];
+    if (pid && !alive(Number(pid))) try { fs.rmSync(path.join(tmp, n), { recursive: true, force: true }); } catch { /* the next export tries again */ }
+  }
+}
+
 /** The pinned Electron, installed once per machine from renderer/'s lockfile, outside the skill's folder. */
 function electron() {
   const home = path.join(os.homedir(), '.local/share/html-to-mp4'), lock = 'package-lock.json';
@@ -106,14 +139,15 @@ export function kill(child) {
   else child.kill('SIGKILL');
 }
 
-/** Starts one Electron on a job; `on` gets its messages. The promise settles when it ends, and fails when it failed. */
-function start(bin, job, on, running) {
-  const child = spawn(bin, [path.join(RENDERER, 'worker.cjs')], { env: { ...process.env, PAGE_JOB: JSON.stringify(job) }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
+/** Starts one Electron on a job; `on` gets its messages. The promise settles when it ends, and fails when it failed, with
+ *  gpu set on the error when the graphics card is to blame and not the page (see renderer/page.cjs). */
+function start(bin, job, on, running, script = 'worker.cjs') {
+  const child = spawn(bin, [path.join(RENDERER, script)], { env: { ...process.env, PAGE_JOB: JSON.stringify(job) }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
   running.add(child);
   return new Promise((ok, no) => {
-    child.on('message', (m) => { if (m.error) no(new Error(m.error)); else on(m, child); });
+    child.on('message', (m) => { if (m.error) no(Object.assign(new Error(m.error), { gpu: m.gpu })); else on(m, child); });
     child.on('error', no);
-    child.on('exit', (code) => { running.delete(child); if (code === 0) ok(); else no(new Error(`the page's renderer stopped (exit ${code})`)); });
+    child.on('exit', (code) => { running.delete(child); if (code === 0) ok(); else no(Object.assign(new Error(`the page's renderer stopped (exit ${code})`), { gpu: script !== 'worker.cjs' })); });
   });
 }
 
@@ -124,6 +158,8 @@ function start(bin, job, on, running) {
  *     { video, workerGB, perSlot, draw({ from, to, index, out, encode, ...plan }), pause(on), stop() }
  * video is window.video's object; workerGB the RAM of drawing one part, its encoder included; perSlot how many parts one
  * slot (four threads) may draw at a time while the RAM allows it, 1 when left out; stop() ends every process it started.
+ * A source may also have drawOnGpu({ parts, qp, ...plan }), which draws every part into its file on the graphics card, and
+ * gpuGB, the RAM that takes. It fails with gpu: true on the error when the card is to blame; the CPU then draws them all.
  */
 export async function openPage({ file, query, work, note }) {
   const url = pathToFileURL(file).href + (query ? `?${query}` : ''), bin = electron(), running = new Set();
@@ -138,6 +174,12 @@ export async function openPage({ file, query, work, note }) {
     video, workerGB: WORKER_GB,
     draw: ({ width, height, scale, fps, from, to, index, out, encode }) => start(bin,
       { url, width, height, scale, fps, gpu: !!video.webgl, encode, from, to, out, profile: path.join(work, `profile-${index}`) }, heard, running),
+    // the card's encoder is reached through Direct3D textures here, so elsewhere the CPU draws
+    ...(process.platform === 'win32' && { gpuGB: WORKER_GB, drawOnGpu: ({ width, height, scale, fps, w, h, parts: all, qp }) => {
+      let starts = 0;
+      return drawAgain(all, (left, drawn) => start(bin, { url, width, height, scale, fps, w, h, qp, gpu: true, parts: left, profile: path.join(work, `profile-gpu-${starts++}`) },
+        (m) => { heard(m); if ('drawn' in m) drawn(m.drawn); }, running, 'gpu-worker.cjs'), note);
+    } }),
     pause: (pause) => { for (const c of running) if (c.connected) c.send({ pause }); },
     stop: () => { for (const c of running) kill(c); },
   };
@@ -158,7 +200,8 @@ export async function main(args = process.argv.slice(2), open = openPage) {
   const out = path.join(folder, `${stem}-v${o.version ?? nextVersion(folder, stem)}.mp4`);
   if (fs.existsSync(out)) throw new Error(`${out} exists: give the new version a new number`);
   fs.mkdirSync(folder, { recursive: true });
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'html-to-mp4-'));
+  sweep();
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), `html-to-mp4-${o['keep-parts'] ? 'parts' : process.pid}-`));
   let unwatch = () => {}, source, want;
   const cleanup = () => {
     unwatch();
@@ -179,14 +222,32 @@ export async function main(args = process.argv.slice(2), open = openPage) {
     if (!(to > from)) throw new Error('nothing to export between --from and --to');
     const todo = parts(from, to, p.fps).map((x, index) => ({ ...x, index, out: path.join(work, `part-${index}.mp4`) })), files = todo.map((x) => x.out);
 
-    const slots = await takeSlots(Math.min(Number(o.workers ?? SLOTS), todo.length), source.workerGB);
-    const n = Math.min(Math.max(slots, Math.min(slots * perSlot, workersByRam(freeGB(), source.workerGB))), todo.length);
-    let stop;
+    let stop, how;
     const stopped = new Promise((_, no) => { stop = (why) => no(new Error(`render stopped: ${why}`)); });
-    unwatch = watchMachine(work, { stop, pause: source.pause });
-    const encode = encodeArgs(spec[kind].x264, p);
-    const workers = Array.from({ length: n }, async () => { for (let x; (x = todo.shift());) await source.draw({ ...p, ...x, encode }); });
-    await Promise.race([Promise.all(workers), stopped]);
+    stopped.catch(() => { /* heard by whichever race below is on */ });
+    if (source.drawOnGpu && !o['no-gpu']) {
+      if (!takeGpuSlot(source.gpuGB)) console.log('the graphics card has no slot free, or the RAM is short: drawing on the CPU');
+      else {
+        unwatch = watchMachine(work, { stop, pause: source.pause });
+        try {
+          await Promise.race([source.drawOnGpu({ ...p, parts: todo, qp: gpuQuality(spec[kind]) }), stopped]);
+          how = 'on the graphics card';
+        } catch (e) {
+          if (!e.gpu) throw e;
+          console.log(`the graphics card failed (${e.message}): drawing the whole video on the CPU`);
+        }
+        unwatch(); releaseSlots();
+      }
+    }
+    if (!how) {
+      const slots = await takeSlots(Math.min(Number(o.workers ?? SLOTS), todo.length), source.workerGB);
+      const n = Math.min(Math.max(slots, Math.min(slots * perSlot, workersByRam(freeGB(), source.workerGB))), todo.length);
+      unwatch = watchMachine(work, { stop, pause: source.pause });
+      const encode = encodeArgs(spec[kind].x264, p);
+      const workers = Array.from({ length: n }, async () => { for (let x; (x = todo.shift());) await source.draw({ ...p, ...x, encode }); });
+      await Promise.race([Promise.all(workers), stopped]);
+      how = `${n} worker${n > 1 ? 's' : ''}`;
+    }
 
     const list = path.join(work, 'parts.txt'), silent = path.join(work, 'silent.mp4');
     fs.writeFileSync(list, files.map((f) => `file '${path.basename(f)}'\n`).join(''));
@@ -198,7 +259,7 @@ export async function main(args = process.argv.slice(2), open = openPage) {
       '-c:a', ENCODER[sound], '-b:a', '192k', '-ar', '48000', '-t', seconds.toFixed(6), '-movflags', '+faststart', out], { stdio: ['ignore', 'ignore', 'inherit'] });
     else fs.copyFileSync(silent, out);
     want = { w: p.w, h: p.h, fps: p.fps, seconds, audio: sound };
-    console.log(`${to - from} frames, ${n} worker${n > 1 ? 's' : ''}, ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+    console.log(`${to - from} frames, ${how}, ${((Date.now() - t0) / 1000).toFixed(0)} s`);
   } finally { cleanup(); }
   const whole = o.from === undefined && o.to === undefined; // a stretch is not as loud as the video it is cut from
   return check(out, want, whole ? spec[kind] : {}) ? 0 : 1;
