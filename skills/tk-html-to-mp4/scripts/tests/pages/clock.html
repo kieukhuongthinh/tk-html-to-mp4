@@ -1,8 +1,10 @@
 <!doctype html>
 <meta charset="utf-8">
 <!-- A page whose every frame says its own number: 12 blocks hold the frame's bits, a new picture is swapped in every
-     half second (green, then blue) and a ball moves. Used by html-to-mp4.test.mjs. ?duration=<s> sets the length and
-     ?break=<what> makes one of the mistakes the exporter has to stop on. -->
+     half second (green, then blue) and a ball moves. Used by html-to-mp4.test.mjs. ?duration=<s> sets the length,
+     ?count=1 has the blocks say how many frames were asked for since the page opened, which a page should not keep,
+     ?slow=1 is ready only after a while, and in each frame moves the ball some time before it sets the blocks,
+     ?late=1 loads a CSS picture in the middle of the video, and ?break=<what> makes one of the mistakes the exporter has to stop on. -->
 <style>
   @keyframes spin { to { transform: rotate(1turn); } }
   body { margin: 0; background: #fff3d6; width: 432px; height: 768px; position: relative; overflow: hidden; }
@@ -15,16 +17,22 @@
 <div id="bits"></div><div id="ball"></div><img id="pic">
 <script>
   const q = new URLSearchParams(location.search), FPS = 30, wrong = q.get('break');
+  let asked = 0, loaded = !q.get('slow');
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  if (!loaded) window.ready = wait(400).then(() => { loaded = true; });
   window.video = { duration: Number(q.get('duration') || 6), width: 432, height: 768, fps: FPS, webgl: wrong === 'webgl' };
   const picture = (n) => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1600"><rect width="1600" height="1600" fill="${n % 2 ? '#0000ff' : '#00ff00'}"/></svg>`)}`;
   bits.innerHTML = '<i></i>'.repeat(12);
-  if (wrong !== 'no-seek') window.seek = (t) => {
+  if (wrong !== 'no-seek') window.seek = async (t) => {
     const f = Math.round(t * FPS);
     if (f >= 10 && wrong === 'throw') throw new Error('the page broke here');
     if (f >= 10 && wrong === 'network') fetch('https://example.com/data.json');
     if (f >= 10 && wrong === 'clock') ball.className = 'spin';
-    for (let i = 0; i < 12; i++) bits.children[i].style.background = f >> i & 1 ? '#000' : '#fff';
+    if (f >= 10 && q.get('late')) bits.style.backgroundImage = 'url(dot.svg)';
     ball.style.left = `${24 + 280 * (t % 2) / 2}px`;
+    if (q.get('slow')) await wait(40);
+    const says = q.get('count') ? asked++ : loaded ? f : 4095;
+    for (let i = 0; i < 12; i++) bits.children[i].style.background = says >> i & 1 ? '#000' : '#fff';
     pic.src = f >= 10 && wrong === 'picture' ? 'no-such-picture.png' : picture(Math.floor(f / 15));
   };
 </script>
