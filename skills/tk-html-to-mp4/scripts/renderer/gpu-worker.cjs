@@ -22,13 +22,15 @@ const patience = (before, promise, what) => within(promise, before ? FRAME_TIMEO
 let encoder, encoded = () => {};
 async function startEncoder() {
   encoder = new BrowserWindow({ show: false, webPreferences: { preload: path.join(__dirname, 'encoder-preload.cjs'), partition: 'encoder', sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
+  encoder.webContents.on('render-process-gone', (_e, d) => fail(`the encoder's process stopped: ${d.reason}`, true));
+  encoder.webContents.on('preload-error', (_e, _file, e) => fail(`the encoder's page broke: ${e.message}`, true));
   await encoder.loadFile(path.join(__dirname, 'encoder.html'));
   const mine = (then) => (e, m) => { if (e.sender === encoder.webContents) then(m); };
   ipcMain.on('chunk', mine((bytes) => encoded(bytes)));
   ipcMain.on('error', mine((text) => fail(`the graphics card's encoder: ${text}`, true)));
   const answer = new Promise((ok) => ipcMain.once('ready', mine(ok)));
   encoder.webContents.send('start', { width: job.w, height: job.h, pageWidth: W, pageHeight: H, fps, qp: job.qp, stripRow: STRIP_ROW, check: CHECK });
-  const wrong = await within(answer, FIRST_TIMEOUT, 'the encoder did not start'); // rare, and another start brings it
+  const wrong = await within(answer, FRAME_TIMEOUT, 'the encoder did not start'); // Chromium takes 4 to 7 s to look up the encoders, and over 10 on a busy machine
   if (wrong) throw Object.assign(new Error(wrong), { gpu: 'unable' });
 }
 

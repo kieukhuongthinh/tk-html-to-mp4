@@ -21,7 +21,7 @@ for (const d of [tmp, slots]) fs.mkdirSync(d);
 Object.assign(process.env, { TEMP: tmp, TMP: tmp, TMPDIR: tmp, RENDER_SLOTS_DIR: slots });
 after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
 
-const { BUDGET, SLOTS, budgetOf, releaseSlots, takeGpuSlot, vmStatBytes, watchMachine, workersByRam } = await import('../budget.mjs');
+const { BUDGET, SLOTS, budgetOf, hold, releaseSlots, takeGpuSlot, vmStatBytes, watchMachine, workersByRam } = await import('../budget.mjs');
 const { probe, problems } = await import('../check.mjs');
 const { SPEC, drawAgain, encodeArgs, gpuQuality, main, nextVersion, openPage, parts, plan, sweep, workerGB } = await import('../html-to-mp4.mjs');
 
@@ -107,6 +107,7 @@ test('versions count on from the highest one there', () => {
   const d = path.join(dir, 'versions'); fs.mkdirSync(d);
   for (const n of ['a-draft-v2.mp4', 'a-draft-v10.wav', 'ab-draft-v40.mp4', 'a-draft-vx.mp4']) fs.writeFileSync(path.join(d, n), '');
   assert.equal(nextVersion(d, 'a-draft'), 11);
+  assert.equal(nextVersion(d, 'A-draft'), 11);
   assert.equal(nextVersion(path.join(d, 'none'), 'a-draft'), 1);
 });
 
@@ -151,7 +152,11 @@ test('a slot is free again once its export is gone', () => {
     releaseSlots(taken);
     assert.deepEqual(fs.readdirSync(slots), ['gpu-0'], 'only its own slot is given back');
   }
-  fs.rmSync(slot(0));
+  fs.utimesSync(slot(0), 1, 1);
+  const before = takeGpuSlot(0);
+  assert.deepEqual(before, [slot(0)], 'one from before the machine started is nobody\'s, whatever runs under its pid now');
+  releaseSlots(before);
+  assert.throws(() => hold(path.join(dir, 'no-such-folder/slot')), /ENOENT/, 'a file that cannot be written is not waited for');
 });
 
 test('a card that fails is started again on the parts left, and given up after three starts in vain', async () => {
@@ -225,6 +230,13 @@ test('two exports in one process share the slots, and neither writes over the ot
   assert.deepEqual(made('twins').sort(), ['twins-draft-v1.mp4', 'twins-draft-v2.mp4']);
   assert.equal(most, SLOTS);
   assert.equal(process.listenerCount('SIGINT'), 0);
+});
+
+test('an export finds a free number for a name it cannot see in its folder', async () => {
+  fs.mkdirSync(path.join(dir, 'sub'));
+  for (const n of [1, 2]) assert.equal(await from(source({ seconds: 1 }), 'sub/one'), 0, `export ${n}`);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'sub')), ['one-draft-v1.mp4', 'one-draft-v2.mp4']);
+  if (process.platform === 'win32') await assert.rejects(from(source({ seconds: 1 }), 'Talk 1: intro'), /Windows allows none of/);
 });
 
 test('a video that this machine could never draw is refused, not waited for', async () => {
@@ -308,6 +320,12 @@ test('a page may take its time: window.ready and the promise of seek(t) are wait
   const r = run('--name', 'slow', '--query', 'slow=1&duration=2');
   assert.equal(r.code, 0, r.text);
   assert.deepEqual(numbers('slow-draft-v1.mp4', 480 / 432), count(30, (n) => 2 * n));
+});
+
+test('what a page says is marked as the page\'s, line by line', () => {
+  const r = run('--name', 'talk', '--query', 'talk=1&duration=1');
+  assert.equal(r.code, 0, r.text);
+  assert.match(r.text, /^page: one\r?\npage: \[31mtwo$/m);
 });
 
 test('a picture loaded in the middle of the video is named', () => {

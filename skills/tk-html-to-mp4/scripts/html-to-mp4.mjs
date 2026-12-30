@@ -74,8 +74,8 @@ export function parts(from, to, fps) {
 }
 
 export function nextVersion(folder, stem) {
-  const names = fs.existsSync(folder) ? fs.readdirSync(folder) : [];
-  const found = names.filter((n) => n.startsWith(`${stem}-v`)).map((n) => parseInt(n.slice(stem.length + 2), 10)).filter(Number.isInteger);
+  const names = fs.existsSync(folder) ? fs.readdirSync(folder) : [], start = `${stem}-v`.toLowerCase(); // Film and film are one file on Windows
+  const found = names.filter((n) => n.toLowerCase().startsWith(start)).map((n) => parseInt(n.slice(stem.length + 2), 10)).filter(Number.isInteger);
   return Math.max(0, ...found) + 1;
 }
 
@@ -132,16 +132,15 @@ async function electron() {
   // exports started together would install into each other's files
   fs.mkdirSync(home, { recursive: true });
   for (let waited = 0; !hold(one); waited++) {
-    if (!waited) console.log('waiting: another export is installing Electron');
+    if (waited === 900) throw new Error(`another export has been installing Electron for 15 minutes; if none is, delete ${one}`);
+    if (waited % 60 === 0) console.log(`waiting: another export is installing Electron (${one})`);
     await sleep(1000);
   }
-  try { if (!installed()) install(home, module); } finally { fs.rmSync(one, { force: true }); }
+  try { if (!installed()) install(home, module); } finally { releaseSlots([one]); }
   return binary();
 }
 
 function install(home, module) {
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major < 22 || (major === 22 && minor < 12)) throw new Error(`Node ${process.versions.node} is too old: Electron's installer needs 22.12 or later`);
   console.log(`installing Electron into ${home} (about 160 MB, once per machine)`);
   for (const f of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(RENDERER, f), path.join(home, f));
   try {
@@ -229,8 +228,8 @@ function untrack(cleanup) { live.delete(cleanup); if (!live.size) for (const s o
 /** Puts a finished file into `folder` under the version asked for, or the next free one: an export that ran meanwhile may
  *  have taken the number that was free at the start. */
 function deliver(made, folder, stem, version) {
-  for (;;) {
-    const out = path.join(folder, `${stem}-v${version ?? nextVersion(folder, stem)}.mp4`);
+  for (let n = version ?? nextVersion(folder, stem); ; n++) {
+    const out = path.join(folder, `${stem}-v${n}.mp4`);
     try { fs.copyFileSync(made, out, fs.constants.COPYFILE_EXCL); return out; }
     catch (e) {
       if (e.code !== 'EEXIST') { fs.rmSync(out, { force: true }); throw e; }
@@ -244,9 +243,11 @@ export async function main(args = process.argv.slice(2), open = openPage) {
   const { values: o, positionals } = parseArgs({ args, allowPositionals: true, options: {
     name: { type: 'string' }, audio: { type: 'string' }, final: { type: 'boolean' }, version: { type: 'string' }, spec: { type: 'string' }, 'no-gpu': { type: 'boolean' }, query: { type: 'string' }, scale: { type: 'string' },
     from: { type: 'string' }, to: { type: 'string' }, workers: { type: 'string' }, 'keep-parts': { type: 'boolean' } } });
-  const [page, dir] = positionals;
+  const [page, dir] = positionals, [major, minor] = process.versions.node.split('.').map(Number);
+  if (major < 22 || (major === 22 && minor < 12)) throw new Error(`Node ${process.versions.node} is too old: 22.12 or later is needed`);
   if (!page || !dir) throw new Error('usage: node html-to-mp4.mjs <page.html> <folder> [--name <name>] [--audio <mix.wav>] [--final]');
   for (const tool of ['ffmpeg', 'ffprobe']) if (spawnSync(tool, ['-version'], { stdio: 'ignore', windowsHide: true }).error) throw new Error(`${tool} is not on the PATH: install ffmpeg first (https://ffmpeg.org/download.html)`);
+  if (process.platform === 'win32' && /[<>:"|?*]/.test(o.name ?? '')) throw new Error(`--name ${o.name}: Windows allows none of < > : " | ? * in a file's name`);
   if (!fs.existsSync(page)) throw new Error(`no page ${page}`);
   if (o.audio && !fs.existsSync(o.audio)) throw new Error(`no audio file ${o.audio}`);
   const spec = o.spec ? JSON.parse(fs.readFileSync(o.spec, 'utf8')) : SPEC;

@@ -4,7 +4,7 @@
      half second (green, then blue) and a ball moves. Used by html-to-mp4.test.mjs. ?duration=<s> sets the length,
      ?count=1 has the blocks say how many frames were asked for since the page opened, which a page should not keep,
      ?slow=1 is ready only after a while, and in each frame moves the ball some time before it sets the blocks,
-     ?late=1 loads a CSS picture in the middle of the video, ?width=<px> makes the frame that wide, ?restless=1 moves by itself until the first frame is asked for, ?outside=1 has something
+     ?late=1 loads a CSS picture in the middle of the video, ?width=<px> makes the frame that wide, ?restless=1 moves by itself until the first frame is asked for, ?talk=1 writes to the console, ?outside=1 has something
      lie outside the frame and a rule that matches any element beside the body, ?sneak=<port> tries to reach that UDP port
      and the camera without asking the network in the usual way, and ?break=<what> makes one of the mistakes the exporter has to stop on. -->
 <style>
@@ -25,6 +25,7 @@
   window.video = { duration: Number(q.get('duration') || 6), width: Number(q.get('width') || 432), height: 768, fps: FPS, webgl: wrong === 'webgl' };
   const picture = (n) => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1600"><rect width="1600" height="1600" fill="${n % 2 ? '#0000ff' : '#00ff00'}"/></svg>`)}`;
   if (q.get('restless')) ball.className = 'spin';
+  if (q.get('talk')) console.error('one\n\u001b[31mtwo');
   if (q.get('outside')) {
     document.body.style.overflow = 'visible';
     document.body.insertAdjacentHTML('beforeend', '<div style="position:absolute;left:400px;top:700px;width:3000px;height:20px"></div><style>html > div { margin: 20px !important; opacity: 0; transition: all .3s }</style>');

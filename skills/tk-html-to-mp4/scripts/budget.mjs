@@ -39,18 +39,30 @@ const held = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return 
 /** How many workers of `workerGB` each the free RAM allows above the floor. */
 export const workersByRam = (free, workerGB, floorGB = BUDGET.floorGB) => Math.max(0, Math.floor((free - floorGB) / workerGB));
 
-/** Whether whoever wrote `owner` into the file `f` is gone. One that holds no pid was left by a full disk or a crash
- *  between making the file and writing it, unless it is only just being written. */
+/** Whether whoever wrote `owner` into the file `f` is gone. One from before the machine's last start is, though its pid
+ *  may be another program's by now. One that holds no pid was left by a full disk or a crash between making the file and
+ *  writing it, unless it is only just being written. */
 function abandoned(f, owner) {
-  if (/^[1-9]\d*$/.test(owner)) return !alive(Number(owner));
-  try { return Date.now() - fs.statSync(f).mtimeMs > 5000; } catch { return false; }
+  if (/^[1-9]\d*$/.test(owner) && !alive(Number(owner))) return true;
+  let age;
+  try { age = (Date.now() - fs.statSync(f).mtimeMs) / 1000; } catch { return false; }
+  return age > (/^[1-9]\d*$/.test(owner) ? os.uptime() + 60 : 5);
 }
 
-/** Takes the file `f` for this process, also from one that is gone. False when another export holds it, in this process or not. */
+/** Takes the file `f` for this process, also from one that is gone. False when another export holds it, in this process or
+ *  not; throws when it cannot be written at all, since waiting would never end. */
 export function hold(f) {
   const owner = held(f);
   if (owner !== null && abandoned(f, owner) && held(f) === owner) fs.rmSync(f, { force: true });
-  try { fs.writeFileSync(f, String(process.pid), { flag: 'wx' }); return true; } catch { return false; }
+  for (let tries = 1; ; tries++) {
+    try { fs.writeFileSync(f, String(process.pid), { flag: 'wx' }); return true; }
+    catch (e) {
+      if (e.code === 'EEXIST') return false;
+      // Windows refuses for a moment while another process deletes the file
+      if (tries === 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
 }
 
 function grab(want, kind = 'slot', slots = SLOTS) {
@@ -63,6 +75,7 @@ function grab(want, kind = 'slot', slots = SLOTS) {
 /** Takes up to `want` slots, waiting until the RAM and the other exports leave at least one. Returns them, for
  *  releaseSlots. Throws when this machine could never give a worker its RAM. */
 export async function takeSlots(want, workerGB, log = console.log) {
+  if (!(workerGB >= 0)) throw new Error(`workerGB is ${workerGB}: a source gives the GB of one part, or a function of the plan that does`);
   if (workerGB + BUDGET.floorGB > os.totalmem() / GB) throw new Error(`a video of this size needs ${workerGB.toFixed(1)} GB of RAM beside the ${BUDGET.floorGB.toFixed(1)} GB kept free, more than this machine has`);
   for (let waited = 0; ; waited += 5) {
     const byRam = workersByRam(freeGB(), workerGB), taken = byRam > 0 ? grab(Math.min(want, byRam)) : [];

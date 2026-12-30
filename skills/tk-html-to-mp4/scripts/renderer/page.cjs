@@ -6,7 +6,8 @@
 //
 // The page runs in Chromium's sandbox, without Node. It may read this computer's files, and gets no network and no
 // permission (camera, microphone, screen, clipboard, other apps). The request filter in open() names what a page asked
-// for; WebRTC, WebTransport and DNS lookups never reach that filter, so the proxy and the resolver below lead nowhere.
+// for; WebRTC, WebTransport and DNS lookups never reach that filter, so the proxy and the resolver below lead nowhere,
+// and WebRTC may use nothing but the proxy.
 const { app, BrowserWindow, session } = require('electron');
 const os = require('node:os');
 
@@ -19,6 +20,9 @@ const STRIP_ROW = Math.round((height + GAP + STRIP / 2) * scale), CHECK = 77;
 const FRAME_TIMEOUT = 30_000, READY_TIMEOUT = 60_000;
 
 const say = (m) => process.send?.(m);
+/** Text a page wrote, for the command's output: every line after the first says where it comes from, and no code in it
+ *  reaches the terminal. */
+const fromPage = (text) => String(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').slice(0, 2000).replaceAll('\n', '\npage: ');
 let failed = false;
 /** Ends the process with a reason. `gpu` says the graphics card is to blame, not the page: true when another try may work,
  *  'unable' when the card cannot do it at all. */
@@ -76,7 +80,7 @@ const START = `(async () => {
 /** Whether a file: address stays here: file://host/share/… is another computer's, unless the page itself is there. */
 function onThisComputer(address) {
   const { host, pathname } = new URL(address);
-  return host === new URL(url).host && !/^\/[\\/]/.test(pathname);
+  return (!host || host === new URL(url).host) && !/^\/[\\/]/.test(pathname);
 }
 
 /** Opens the page. `offscreen` adds to Electron's own option of that name; `partition` gives the page a session of its own. */
@@ -108,7 +112,7 @@ async function open({ offscreen = {}, partition } = {}) {
   wc.setWindowOpenHandler(() => ({ action: 'deny' }));
   wc.on('will-navigate', (e) => { e.preventDefault(); fail('the page tried to leave for another address'); });
   wc.on('render-process-gone', (_e, d) => fail(`the page's process stopped: ${d.reason}`, job.gpu && 'unable'));
-  wc.on('console-message', (e) => { if (e.level === 'error') say({ note: `page: ${e.message}` }); });
+  wc.on('console-message', (e) => { if (e.level === 'error') say({ note: `page: ${fromPage(e.message)}` }); });
   // Chromium has about ten textures to paint on, and each has to be given back: a page that moves before its first frame is
   // asked for would use them all up. Whoever draws takes this off once it listens itself.
   const early = (e) => e.texture?.release();
@@ -117,14 +121,14 @@ async function open({ offscreen = {}, partition } = {}) {
   win.setContentSize(width, VIEW);
   await wc.loadURL(url);
   const r = await within(wc.executeJavaScript(START), READY_TIMEOUT, `window.ready did not settle in ${READY_TIMEOUT / 1000} s`);
-  if (r.error) throw new Error(r.error);
+  if (r.error) throw new Error(fromPage(r.error));
   started = true;
   await wc.executeJavaScript(PAGE_SIDE);
 
   /** Has the page draw the moment t, its strip carrying `id`. */
   async function ask(t, id) {
     const wrong = await within(wc.executeJavaScript(`__draw(${t}, ${id})`), FRAME_TIMEOUT, `seek(${t.toFixed(3)}) did not return in ${FRAME_TIMEOUT / 1000} s`);
-    if (wrong) throw new Error(`at ${t.toFixed(3)} s: ${wrong}`);
+    if (wrong) throw new Error(`at ${t.toFixed(3)} s: ${fromPage(wrong)}`);
     // a picture in an <img> was waited for; one loaded only now for CSS or a canvas may have missed this frame
     for (const src of late.splice(0)) if (!await wc.executeJavaScript(`__awaited(${JSON.stringify(src)})`)) say({ late: src });
   }
