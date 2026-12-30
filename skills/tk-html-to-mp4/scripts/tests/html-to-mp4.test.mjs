@@ -7,10 +7,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
 
 const HERE = import.meta.dirname, EXPORT = path.join(HERE, '../html-to-mp4.mjs'), PAGE = path.join(HERE, 'pages/clock.html');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tk-test-')), tmp = path.join(dir, 'tmp'), slots = path.join(dir, 'slots');
@@ -19,9 +21,9 @@ for (const d of [tmp, slots]) fs.mkdirSync(d);
 Object.assign(process.env, { TEMP: tmp, TMP: tmp, TMPDIR: tmp, RENDER_SLOTS_DIR: slots });
 after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
 
-const { BUDGET, budgetOf, releaseSlots, takeGpuSlot, vmStatBytes, watchMachine, workersByRam } = await import('../budget.mjs');
+const { BUDGET, SLOTS, budgetOf, releaseSlots, takeGpuSlot, vmStatBytes, watchMachine, workersByRam } = await import('../budget.mjs');
 const { probe, problems } = await import('../check.mjs');
-const { SPEC, drawAgain, gpuQuality, main, nextVersion, parts, plan, sweep } = await import('../html-to-mp4.mjs');
+const { SPEC, drawAgain, encodeArgs, gpuQuality, main, nextVersion, openPage, parts, plan, sweep, workerGB } = await import('../html-to-mp4.mjs');
 
 const command = (...args) => {
   const r = spawnSync(process.execPath, [EXPORT, PAGE, dir, ...args], { encoding: 'utf8', timeout: 180_000 });
@@ -66,7 +68,7 @@ function source({ seconds = 9, video = {}, args = (x) => x, drawOnGpu } = {}) {
   const open = async (what) => {
     asked.push(what);
     return { video: { duration: seconds, width: 1080, height: 1920, ...video }, workerGB: 0.1, gpuGB: 0.1, perSlot: 2, draw: async (x) => make('cpu')(x),
-      ...(drawOnGpu && { drawOnGpu: (x) => drawOnGpu(x, make('card')) }), pause() {}, stop() { asked.push('stopped'); } };
+      ...(drawOnGpu && { drawOnGpu: (x) => drawOnGpu(x, make('card')) }), pause(on) { asked.push(`pause ${on}`); }, stop() { asked.push('stopped'); } };
   };
   return { drawn, asked, open };
 }
@@ -113,6 +115,8 @@ test('the RAM floor is kept free', () => {
   assert.equal(workersByRam(6.5, 1.4, 6), 0);
   assert.deepEqual(budgetOf(16, 32), { slots: 3, floorGB: 6, pauseGB: 4, abortGB: 2.5, diskGB: 5 });
   assert.equal(budgetOf(4, 8).slots, 1);
+  assert.equal(workerGB(plan({ duration: 1 }, 'final')), 1.4);
+  assert.ok(workerGB(plan({ duration: 1 }, 'final', 2)) > 3, 'a 4K frame takes more');
   assert.equal(vmStatBytes('Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:      100.\nPages inactive:    50.\nPages speculative:   10.\nPages purgeable:   5.\n'), 165 * 16384);
 });
 
@@ -135,12 +139,18 @@ test('an export pauses when RAM runs short, goes on when it is back, and stops w
 test('a slot is free again once its export is gone', () => {
   const slot = (n) => path.join(slots, `gpu-${n}`);
   fs.writeFileSync(slot(0), String(process.pid)); fs.writeFileSync(slot(1), String(process.pid));
-  assert.equal(takeGpuSlot(0), false, 'both are held by an export that runs');
-  fs.writeFileSync(slot(1), String(gone));
-  assert.equal(takeGpuSlot(0), true);
-  assert.equal(fs.readFileSync(slot(1), 'utf8'), String(process.pid));
-  releaseSlots();
-  assert.deepEqual(fs.readdirSync(slots), ['gpu-0']);
+  assert.deepEqual(takeGpuSlot(0), [], 'both are held by an export that runs');
+  fs.writeFileSync(slot(1), '');
+  assert.deepEqual(takeGpuSlot(0), [], 'an empty one may be on its way to being written');
+  const old = () => { fs.writeFileSync(slot(1), ''); fs.utimesSync(slot(1), 1, 1); };
+  for (const left of [() => fs.writeFileSync(slot(1), String(gone)), old]) {
+    left();
+    const taken = takeGpuSlot(0);
+    assert.deepEqual(taken, [slot(1)]);
+    assert.equal(fs.readFileSync(slot(1), 'utf8'), String(process.pid));
+    releaseSlots(taken);
+    assert.deepEqual(fs.readdirSync(slots), ['gpu-0'], 'only its own slot is given back');
+  }
   fs.rmSync(slot(0));
 });
 
@@ -163,8 +173,12 @@ test('a card that fails is started again on the parts left, and given up after t
 test('the work folder of an export that is gone is deleted, and no other', () => {
   const names = [`html-to-mp4-${gone}-a`, `html-to-mp4-${process.pid}-b`, 'html-to-mp4-parts-c', 'something-else'];
   for (const n of names) fs.mkdirSync(path.join(tmp, n, 'inside'), { recursive: true });
+  const link = path.join(tmp, `html-to-mp4-${gone}-link`), target = path.join(tmp, 'something-else');
+  fs.symlinkSync(target, link, 'junction');
   sweep(tmp);
   assert.deepEqual(names.filter((n) => fs.existsSync(path.join(tmp, n))), names.slice(1));
+  assert.ok(fs.existsSync(path.join(target, 'inside')) && fs.lstatSync(link).isSymbolicLink(), 'a link is not a work folder');
+  fs.rmSync(link);
   for (const n of names) fs.rmSync(path.join(tmp, n), { recursive: true, force: true });
 });
 
@@ -201,6 +215,23 @@ test('a file there already is never written over', async () => {
   assert.equal(fs.readFileSync(path.join(dir, 'kept-draft-v1.mp4'), 'utf8'), 'mine');
 });
 
+test('two exports in one process share the slots, and neither writes over the other', async () => {
+  let now = 0, most = 0;
+  const open = () => {
+    const s = source({ seconds: 4 * SLOTS });
+    return async (what) => { const own = await s.open(what); return { ...own, perSlot: 1, draw: async (x) => { most = Math.max(most, ++now); await wait(300); await own.draw(x); now--; } }; };
+  };
+  assert.deepEqual(await Promise.all([1, 2].map(() => main([PAGE, dir, '--name', 'twins'], open()))), [0, 0]);
+  assert.deepEqual(made('twins').sort(), ['twins-draft-v1.mp4', 'twins-draft-v2.mp4']);
+  assert.equal(most, SLOTS);
+  assert.equal(process.listenerCount('SIGINT'), 0);
+});
+
+test('a video that this machine could never draw is refused, not waited for', async () => {
+  const s = source({ seconds: 1 });
+  await assert.rejects(main([PAGE, dir, '--name', 'huge'], async (x) => ({ ...await s.open(x), workerGB: ({ w }) => w * 1000 })), /more than this machine has/);
+});
+
 test('a wrong file does not end in success', async () => {
   const untagged = source({ seconds: 1, args: (x) => ({ ...x, encode: ['-c:v', 'libx264'] }) });
   assert.equal(await from(untagged, 'untagged'), 1);
@@ -230,6 +261,10 @@ test('a card that fails halfway leaves the whole video to the CPU, and a page th
   const s = source({ drawOnGpu: async ({ parts: all, ...p }, make) => { make({ ...p, ...all[0] }); throw Object.assign(new Error('the card is gone'), { gpu: true }); } });
   assert.equal(await from(s, 'fallback'), 0);
   assert.deepEqual([s.drawn[0], s.drawn.slice(1).sort()], ['card 0', ['cpu 0', 'cpu 1', 'cpu 2']]);
+  assert.equal(s.asked[1], 'pause false', 'a pause on the card must not hold the CPU');
+  const lost = source({ drawOnGpu: async ({ parts: all, ...p }, make) => { for (const x of all) make({ ...p, ...x, to: x.to - 1 }); } });
+  assert.equal(await from(lost, 'fallback'), 0);
+  assert.equal(lost.drawn.filter((d) => d.startsWith('cpu')).length, 3, 'frames the card lost are drawn by the CPU');
   const wrong = source({ drawOnGpu: async () => { throw new Error('at 1.000 s: the page broke here'); } });
   await assert.rejects(from(wrong, 'wrong-page'), /the page broke here/);
   assert.deepEqual(wrong.drawn, []);
@@ -286,6 +321,7 @@ for (const [wrong, says] of [
   ['throw', /at 0\.\d+ s: Error: the page broke here/],
   ['picture', /no-such-picture\.png/],
   ['network', /asked the network for https:\/\/example\.com/],
+  ['share', /asked the network for file:\/\/127\.0\.0\.1\/none/],
   ['clock', /animation or transition \(spin on <div class="spin">\) runs on its own clock/],
 ]) test(`stops and says why: ${wrong}`, () => {
   const r = run('--name', `wrong-${wrong}`, '--query', `break=${wrong}&duration=2`);
@@ -300,11 +336,81 @@ test('--no-gpu refuses a page that draws with WebGL, with an exit code of its ow
   assert.match(r.text, /--no-gpu was given/);
 });
 
+test('the command works through a link to the skill, as installers make one', () => {
+  const link = path.join(dir, 'linked');
+  fs.symlinkSync(path.join(HERE, '../..'), link, 'junction');
+  const r = spawnSync(process.execPath, [path.join(link, 'scripts/html-to-mp4.mjs')], { encoding: 'utf8' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /usage: node html-to-mp4\.mjs/);
+});
+
+test('a page of any shape exports, whatever lies outside its frame and whatever its rules match', () => {
+  const r = run('--name', 'wide', '--query', 'width=1366&outside=1&duration=1');
+  assert.equal(r.code, 0, r.text);
+  const { width, height } = probe(path.join(dir, 'wide-draft-v1.mp4'));
+  assert.deepEqual([width, height], [854, 480]);
+  assert.deepEqual(numbers('wide-draft-v1.mp4', 480 / 768), count(15, (n) => 2 * n));
+});
+
+test('a part started while the RAM is short waits', async () => {
+  const work = path.join(dir, 'paused'), out = path.join(work, 'part.mp4'), p = plan({ duration: 1, width: 432, height: 768 }, 'draft');
+  fs.mkdirSync(work);
+  const page = await openPage({ file: PAGE, query: 'duration=1', work, note() {} });
+  try {
+    page.pause(true);
+    let done = false;
+    const drawing = page.draw({ ...p, from: 0, to: 15, index: 0, out, encode: encodeArgs(SPEC.draft.x264, p) }).then(() => { done = true; });
+    await wait(4000);
+    assert.equal(done, false);
+    page.pause(false);
+    await drawing;
+    assert.equal(probe(out).seconds, 1);
+  } finally { page.stop(); }
+});
+
+test('nothing is started once an export has been stopped', async () => {
+  const work = path.join(dir, 'stopped');
+  fs.mkdirSync(work);
+  const page = await openPage({ file: PAGE, query: 'duration=1', work, note() {} });
+  page.stop();
+  await assert.rejects(page.draw({ ...plan({ duration: 1 }, 'draft'), from: 0, to: 15, index: 0, out: path.join(work, 'part.mp4'), encode: [] }), /the export was stopped/);
+});
+
+/** A page that tries every way out: nothing arrives, and what it asked for is said. */
+async function sneaks(name, ...args) {
+  const heard = [], socket = dgram.createSocket('udp4').on('message', (m) => heard.push(m));
+  await new Promise((ok) => socket.bind(0, '127.0.0.1', ok));
+  const r = command('--name', name, '--query', `sneak=${socket.address().port}&duration=1`, ...args);
+  await wait(300); // what came while the command ran is read now
+  socket.close();
+  assert.equal(r.code, 0, r.text);
+  assert.equal(heard.length, 0, 'packets left the page');
+  assert.match(r.text, /asked for a permission \(media\): refused/);
+  return r;
+}
+test('a page gets no network by any other door, and no permission', () => sneaks('sneak', '--no-gpu'));
+
+test('an ffmpeg lying in the current folder is not run', { skip: process.platform !== 'win32' && 'Windows looks there first' }, () => {
+  const cwd = path.join(dir, 'planted'), env = { ...process.env };
+  fs.mkdirSync(cwd);
+  for (const n of ['ffmpeg.exe', 'ffprobe.exe']) fs.copyFileSync(path.join(process.env.SystemRoot, 'System32/whoami.exe'), path.join(cwd, n));
+  for (const k of Object.keys(env)) if (k.toLowerCase() === 'nodefaultcurrentdirectoryinexepath') delete env[k];
+  const r = spawnSync(process.execPath, [EXPORT, PAGE, dir, '--name', 'planted-video', '--query', 'duration=1', '--no-gpu'], { cwd, env, encoding: 'utf8', timeout: 180_000 });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+});
+
+/** Skips the test when an export's output says that this machine has no card to use now. */
+function noCard(t, text) {
+  const none = /has no slot free, or the RAM is short|has no H\.264 encoder/.test(text);
+  if (none) t.skip(text.trim().split('\n')[0]);
+  return none;
+}
+
 /** Exports on the card. Skips the test when this machine has none to use; a card that is there and fails is a failure. */
 function onCard(t, ...args) {
   if (process.platform !== 'win32') { t.skip('the card is used on Windows only'); return false; }
-  const r = command(...args), none = /has no slot free, or the RAM is short|has no H\.264 encoder/.exec(r.text);
-  if (none) { t.skip(r.text.trim().split('\n')[0]); return false; }
+  const r = command(...args);
+  if (noCard(t, r.text)) return false;
   assert.equal(r.code, 0, r.text);
   assert.match(r.text, /on the graphics card, /);
   assert.doesNotMatch(r.text, /failed/, 'the card works only after another start');
@@ -327,9 +433,36 @@ test('on the graphics card, a page may take its time, and no picture painted mea
   assert.deepEqual(numbers('on-card-slow-draft-v1.mp4', 480 / 432), count(30, (n) => 2 * n));
 });
 
+test('on the graphics card, a page that moves before it is asked for a frame does not use up the pictures', (t) => {
+  if (!onCard(t, '--name', 'on-card-restless', '--query', 'restless=1&slow=1&duration=9')) return;
+  assert.deepEqual(numbers('on-card-restless-draft-v1.mp4', 480 / 432), count(135, (n) => 2 * n));
+});
+
+test('on the graphics card, an export that is stopped does not start again', async (t) => {
+  if (!onCard(t, '--name', 'on-card-before-stop', '--query', 'duration=1')) return;
+  const work = path.join(dir, 'stopped-card'), notes = [], p = plan({ duration: 60, width: 432, height: 768 }, 'final');
+  fs.mkdirSync(work);
+  const page = await openPage({ file: PAGE, query: 'duration=60', work, note: (n) => notes.push(n) });
+  const drawing = page.drawOnGpu({ ...p, qp: 24, parts: parts(0, 1800, 30).map((x, index) => ({ ...x, index, out: path.join(work, `part-${index}.mp4`) })) });
+  setTimeout(() => page.stop(), 5000);
+  await assert.rejects(drawing, (e) => /the export was stopped/.test(e.message) && !e.gpu);
+  assert.deepEqual(notes, []);
+});
+
+test('on the graphics card, a page gets no network and no permission either', async (t) => {
+  if (!onCard(t, '--name', 'on-card-warm', '--query', 'duration=1')) return;
+  assert.match((await sneaks('on-card-sneak')).text, /on the graphics card, /);
+});
+
+test('on the graphics card, a page of any shape exports, whatever lies outside its frame', (t) => {
+  if (!onCard(t, '--name', 'on-card-wide', '--query', 'width=1366&outside=1&duration=1')) return;
+  assert.deepEqual(numbers('on-card-wide-draft-v1.mp4', 480 / 768), count(15, (n) => 2 * n));
+});
+
 test('on the graphics card, a page that breaks stops the export at once', (t) => {
   if (process.platform !== 'win32') { t.skip('the card is used on Windows only'); return; }
   const r = command('--name', 'wrong-card', '--query', 'break=throw&duration=2');
+  if (noCard(t, r.text)) return;
   assert.equal(r.code, 1, r.text);
   assert.match(r.text, /at 0\.\d+ s: Error: the page broke here/);
   assert.doesNotMatch(r.text, /failed/);

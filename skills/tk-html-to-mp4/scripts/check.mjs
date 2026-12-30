@@ -2,6 +2,10 @@
 // loudness when the spec sets one.
 import { spawnSync } from 'node:child_process';
 
+// Windows looks for a program in the current folder before the PATH, so an ffmpeg.exe lying beside someone's page would be
+// run. This turns that off for this process and the ones it starts (html-to-mp4.mjs imports this file).
+process.env.NoDefaultCurrentDirectoryInExePath = '1';
+
 export function probe(file) {
   const r = spawnSync('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file], { encoding: 'utf8', windowsHide: true });
   if (r.status !== 0) return null;

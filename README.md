@@ -54,7 +54,7 @@ The gain is largest when several videos are exported at once, because the CPU st
 
 ## Try it
 
-You need [Node](https://nodejs.org) 20.11 or later and [ffmpeg](https://ffmpeg.org/download.html) on your PATH.
+You need [Node](https://nodejs.org) 22.12 or later and [ffmpeg](https://ffmpeg.org/download.html) on your PATH.
 
 ```bash
 git clone https://github.com/kieukhuongthinh/tk-html-to-mp4.git
@@ -80,7 +80,7 @@ That is all. [`example.html`](skills/tk-html-to-mp4/assets/example.html) is a pa
 
 ## Good to know
 
-- Pages may read local files only, and run in Chromium's sandbox. Even so, export only pages you trust.
+- Pages run in Chromium's sandbox, without a network, a camera, a microphone or any other permission. They can read the files on your computer, though, and could show them in the video, so export only pages you trust.
 - A `<video>` inside the page and motion blur are not supported.
 - Pictures scaled by the graphics card come out a little softer than from the CPU. `--no-gpu` keeps everything on the CPU.
 - It is tested on Windows 11, and the graphics card on one laptop. macOS and Linux draw on the CPU; they should work but have not been tried; Linux without a screen probably needs `xvfb-run`.

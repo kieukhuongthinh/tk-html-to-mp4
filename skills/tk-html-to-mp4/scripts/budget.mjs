@@ -21,7 +21,6 @@ export const BUDGET = budgetOf(os.cpus().length, os.totalmem() / GB);
 export const SLOTS = BUDGET.slots;
 export const GPU_SLOTS = 2; // two whole videos at once were drawn on one laptop's integrated card without slowing much
 const SLOT_DIR = process.env.RENDER_SLOTS_DIR || path.join(os.homedir(), '.render-slots');
-const mine = [];
 
 /** The RAM macOS can hand out, from the text of `vm_stat`: os.freemem() leaves out what it would free on demand. */
 export function vmStatBytes(text) {
@@ -33,39 +32,53 @@ export function freeGB() {
   if (process.platform === 'darwin') { try { return vmStatBytes(execFileSync('vm_stat', { encoding: 'utf8' })) / GB; } catch { /* the plain number below */ } }
   return os.freemem() / GB;
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const held = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
 
 /** How many workers of `workerGB` each the free RAM allows above the floor. */
 export const workersByRam = (free, workerGB, floorGB = BUDGET.floorGB) => Math.max(0, Math.floor((free - floorGB) / workerGB));
 
-function grab(want, kind = 'slot', slots = SLOTS) {
-  fs.mkdirSync(SLOT_DIR, { recursive: true });
-  for (let i = 0; i < slots && mine.length < want; i++) {
-    const f = path.join(SLOT_DIR, `${kind}-${i}`), owner = held(f);
-    // a slot whose export is gone is free again
-    if (owner !== null && !alive(Number(owner)) && held(f) === owner) fs.rmSync(f, { force: true });
-    try { fs.writeFileSync(f, String(process.pid), { flag: 'wx' }); mine.push(f); } catch { /* another export holds it */ }
-  }
-  return mine.length;
+/** Whether whoever wrote `owner` into the file `f` is gone. One that holds no pid was left by a full disk or a crash
+ *  between making the file and writing it, unless it is only just being written. */
+function abandoned(f, owner) {
+  if (/^[1-9]\d*$/.test(owner)) return !alive(Number(owner));
+  try { return Date.now() - fs.statSync(f).mtimeMs > 5000; } catch { return false; }
 }
 
-/** Takes up to `want` slots, waiting until the RAM and the other exports leave at least one. Returns how many. */
+/** Takes the file `f` for this process, also from one that is gone. False when another export holds it, in this process or not. */
+export function hold(f) {
+  const owner = held(f);
+  if (owner !== null && abandoned(f, owner) && held(f) === owner) fs.rmSync(f, { force: true });
+  try { fs.writeFileSync(f, String(process.pid), { flag: 'wx' }); return true; } catch { return false; }
+}
+
+function grab(want, kind = 'slot', slots = SLOTS) {
+  fs.mkdirSync(SLOT_DIR, { recursive: true });
+  const taken = [];
+  for (let i = 0; i < slots && taken.length < want; i++) { const f = path.join(SLOT_DIR, `${kind}-${i}`); if (hold(f)) taken.push(f); }
+  return taken;
+}
+
+/** Takes up to `want` slots, waiting until the RAM and the other exports leave at least one. Returns them, for
+ *  releaseSlots. Throws when this machine could never give a worker its RAM. */
 export async function takeSlots(want, workerGB, log = console.log) {
+  if (workerGB + BUDGET.floorGB > os.totalmem() / GB) throw new Error(`a video of this size needs ${workerGB.toFixed(1)} GB of RAM beside the ${BUDGET.floorGB.toFixed(1)} GB kept free, more than this machine has`);
   for (let waited = 0; ; waited += 5) {
-    const byRam = workersByRam(freeGB(), workerGB);
-    if (byRam > 0 && grab(Math.min(want, byRam)) > 0) return mine.length;
+    const byRam = workersByRam(freeGB(), workerGB), taken = byRam > 0 ? grab(Math.min(want, byRam)) : [];
+    if (taken.length) return taken;
     if (waited % 60 === 0) log(`waiting: ${freeGB().toFixed(1)} GB of RAM free (a worker needs ${(BUDGET.floorGB + workerGB).toFixed(1)} GB), or all ${SLOTS} render slots are taken`);
     await sleep(5000);
   }
 }
 
-/** Takes a slot of the graphics card when one is free and the RAM allows an export of `workerGB`, and says so. Never waits. */
-export const takeGpuSlot = (workerGB) => workersByRam(freeGB(), workerGB) > 0 && grab(1, 'gpu', GPU_SLOTS) > 0;
+/** Takes a slot of the graphics card when one is free and the RAM allows an export of `workerGB`. Returns it in a list, for
+ *  releaseSlots; the list is empty when there is none. Never waits. */
+export const takeGpuSlot = (workerGB) => workersByRam(freeGB(), workerGB) > 0 ? grab(1, 'gpu', GPU_SLOTS) : [];
 
-export function releaseSlots() {
-  for (const f of mine.splice(0)) if (held(f) === String(process.pid)) fs.rmSync(f, { force: true });
+/** Gives back the slots in `taken`, and empties it. */
+export function releaseSlots(taken) {
+  for (const f of taken.splice(0)) if (held(f) === String(process.pid)) fs.rmSync(f, { force: true });
 }
 
 /**

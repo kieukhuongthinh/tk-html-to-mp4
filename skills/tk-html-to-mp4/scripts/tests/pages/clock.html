@@ -4,7 +4,9 @@
      half second (green, then blue) and a ball moves. Used by html-to-mp4.test.mjs. ?duration=<s> sets the length,
      ?count=1 has the blocks say how many frames were asked for since the page opened, which a page should not keep,
      ?slow=1 is ready only after a while, and in each frame moves the ball some time before it sets the blocks,
-     ?late=1 loads a CSS picture in the middle of the video, and ?break=<what> makes one of the mistakes the exporter has to stop on. -->
+     ?late=1 loads a CSS picture in the middle of the video, ?width=<px> makes the frame that wide, ?restless=1 moves by itself until the first frame is asked for, ?outside=1 has something
+     lie outside the frame and a rule that matches any element beside the body, ?sneak=<port> tries to reach that UDP port
+     and the camera without asking the network in the usual way, and ?break=<what> makes one of the mistakes the exporter has to stop on. -->
 <style>
   @keyframes spin { to { transform: rotate(1turn); } }
   body { margin: 0; background: #fff3d6; width: 432px; height: 768px; position: relative; overflow: hidden; }
@@ -20,13 +22,29 @@
   let asked = 0, loaded = !q.get('slow');
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   if (!loaded) window.ready = wait(400).then(() => { loaded = true; });
-  window.video = { duration: Number(q.get('duration') || 6), width: 432, height: 768, fps: FPS, webgl: wrong === 'webgl' };
+  window.video = { duration: Number(q.get('duration') || 6), width: Number(q.get('width') || 432), height: 768, fps: FPS, webgl: wrong === 'webgl' };
   const picture = (n) => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1600"><rect width="1600" height="1600" fill="${n % 2 ? '#0000ff' : '#00ff00'}"/></svg>`)}`;
+  if (q.get('restless')) ball.className = 'spin';
+  if (q.get('outside')) {
+    document.body.style.overflow = 'visible';
+    document.body.insertAdjacentHTML('beforeend', '<div style="position:absolute;left:400px;top:700px;width:3000px;height:20px"></div><style>html > div { margin: 20px !important; opacity: 0; transition: all .3s }</style>');
+  }
+  if (q.get('sneak')) window.ready = (async () => {
+    const at = `127.0.0.1:${q.get('sneak')}`;
+    try { new WebTransport(`https://${at}/`).ready.catch(() => {}); } catch { /* refused at once */ }
+    const rtc = new RTCPeerConnection({ iceServers: [{ urls: `turn:${at}`, username: 'secret', credential: 'x' }] });
+    rtc.createDataChannel('out');
+    await rtc.setLocalDescription(await rtc.createOffer());
+    await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => {});
+    await wait(1500);
+  })();
   bits.innerHTML = '<i></i>'.repeat(12);
   if (wrong !== 'no-seek') window.seek = async (t) => {
     const f = Math.round(t * FPS);
+    if (q.get('restless')) ball.className = '';
     if (f >= 10 && wrong === 'throw') throw new Error('the page broke here');
     if (f >= 10 && wrong === 'network') fetch('https://example.com/data.json');
+    if (f >= 10 && wrong === 'share') fetch('file://127.0.0.1/none/of-it.txt').catch(() => {});
     if (f >= 10 && wrong === 'clock') ball.className = 'spin';
     if (f >= 10 && q.get('late')) bits.style.backgroundImage = 'url(dot.svg)';
     ball.style.left = `${24 + 280 * (t % 2) / 2}px`;
