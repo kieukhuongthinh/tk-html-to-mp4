@@ -21,7 +21,7 @@ for (const d of [tmp, slots]) fs.mkdirSync(d);
 Object.assign(process.env, { TEMP: tmp, TMP: tmp, TMPDIR: tmp, RENDER_SLOTS_DIR: slots });
 after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
 
-const { BUDGET, SLOTS, budgetOf, hold, releaseSlots, takeGpuSlot, vmStatBytes, watchMachine, workersByRam } = await import('../budget.mjs');
+const { BUDGET, SLOTS, budgetOf, hold, releaseSlots, takeGpuSlot, takeSlots, vmStatBytes, watchMachine, workersByRam } = await import('../budget.mjs');
 const { probe, problems } = await import('../check.mjs');
 const { SPEC, drawAgain, encodeArgs, gpuQuality, main, nextVersion, openPage, parts, plan, sweep, workerGB } = await import('../html-to-mp4.mjs');
 
@@ -108,6 +108,8 @@ test('versions count on from the highest one there', () => {
   for (const n of ['a-draft-v2.mp4', 'a-draft-v10.wav', 'ab-draft-v40.mp4', 'a-draft-vx.mp4']) fs.writeFileSync(path.join(d, n), '');
   assert.equal(nextVersion(d, 'a-draft'), 11);
   assert.equal(nextVersion(d, 'A-draft'), 11);
+  fs.writeFileSync(path.join(d, 'a-draft-v20261230174512345.mp4'), '');
+  assert.equal(nextVersion(d, 'a-draft'), 11, 'a number too long to add 1 to is not counted on from');
   assert.equal(nextVersion(path.join(d, 'none'), 'a-draft'), 1);
 });
 
@@ -157,6 +159,24 @@ test('a slot is free again once its export is gone', () => {
   assert.deepEqual(before, [slot(0)], 'one from before the machine started is nobody\'s, whatever runs under its pid now');
   releaseSlots(before);
   assert.throws(() => hold(path.join(dir, 'no-such-folder/slot')), /ENOENT/, 'a file that cannot be written is not waited for');
+});
+
+test('a slot that the system refuses costs that slot, not the export', async (t) => {
+  const write = fs.writeFileSync, slot = (name) => path.join(slots, name);
+  let stuck = [slot('gpu-0'), slot('slot-0')];
+  t.mock.method(fs, 'writeFileSync', (f, ...rest) => { if (stuck.includes(f)) throw Object.assign(new Error(`EPERM: ${f}`), { code: 'EPERM' }); return write(f, ...rest); });
+  const card = takeGpuSlot(0);
+  assert.deepEqual(card, [slot('gpu-1')]);
+  releaseSlots(card);
+  if (SLOTS > 1) {
+    const taken = await takeSlots(SLOTS, 0);
+    assert.deepEqual(taken, count(SLOTS - 1, (n) => slot(`slot-${n + 1}`)));
+    releaseSlots(taken);
+  }
+  stuck = [slot('gpu-0'), slot('gpu-1'), ...count(SLOTS, (n) => slot(`slot-${n}`))];
+  assert.deepEqual(takeGpuSlot(0), [], 'the CPU is left');
+  await assert.rejects(takeSlots(1, 0), /EPERM/, 'nothing to wait for');
+  assert.deepEqual(fs.readdirSync(slots), []);
 });
 
 test('a card that fails is started again on the parts left, and given up after three starts in vain', async () => {
@@ -242,6 +262,10 @@ test('an export finds a free number for a name it cannot see in its folder', asy
 test('a video that this machine could never draw is refused, not waited for', async () => {
   const s = source({ seconds: 1 });
   await assert.rejects(main([PAGE, dir, '--name', 'huge'], async (x) => ({ ...await s.open(x), workerGB: ({ w }) => w * 1000 })), /more than this machine has/);
+});
+
+test('--workers that is no number of processes is refused, not waited for', async () => {
+  for (const n of ['0', 'abc', '1.5', '']) await assert.rejects(from(source({ seconds: 1 }), 'nobody', `--workers=${n}`), /a whole number from 1 up/, n);
 });
 
 test('a wrong file does not end in success', async () => {

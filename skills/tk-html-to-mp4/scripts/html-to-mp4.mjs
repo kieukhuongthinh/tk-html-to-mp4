@@ -73,9 +73,11 @@ export function parts(from, to, fps) {
   return out;
 }
 
+/** The number after the highest one in `folder`. One too long to count on from, such as a time stamp with milliseconds, is
+ *  passed over: adding 1 to it gives the same number again. */
 export function nextVersion(folder, stem) {
   const names = fs.existsSync(folder) ? fs.readdirSync(folder) : [], start = `${stem}-v`.toLowerCase(); // Film and film are one file on Windows
-  const found = names.filter((n) => n.toLowerCase().startsWith(start)).map((n) => parseInt(n.slice(stem.length + 2), 10)).filter(Number.isInteger);
+  const found = names.filter((n) => n.toLowerCase().startsWith(start)).map((n) => parseInt(n.slice(stem.length + 2), 10)).filter((n) => n < 1e15);
   return Math.max(0, ...found) + 1;
 }
 
@@ -248,6 +250,7 @@ export async function main(args = process.argv.slice(2), open = openPage) {
   if (!page || !dir) throw new Error('usage: node html-to-mp4.mjs <page.html> <folder> [--name <name>] [--audio <mix.wav>] [--final]');
   for (const tool of ['ffmpeg', 'ffprobe']) if (spawnSync(tool, ['-version'], { stdio: 'ignore', windowsHide: true }).error) throw new Error(`${tool} is not on the PATH: install ffmpeg first (https://ffmpeg.org/download.html)`);
   if (process.platform === 'win32' && /[<>:"|?*]/.test(o.name ?? '')) throw new Error(`--name ${o.name}: Windows allows none of < > : " | ? * in a file's name`);
+  if (o.workers !== undefined && !(Number.isInteger(Number(o.workers)) && Number(o.workers) > 0)) throw new Error(`--workers ${o.workers}: a whole number from 1 up`);
   if (!fs.existsSync(page)) throw new Error(`no page ${page}`);
   if (o.audio && !fs.existsSync(o.audio)) throw new Error(`no audio file ${o.audio}`);
   const spec = o.spec ? JSON.parse(fs.readFileSync(o.spec, 'utf8')) : SPEC;

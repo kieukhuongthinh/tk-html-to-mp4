@@ -65,10 +65,16 @@ export function hold(f) {
   }
 }
 
+/** Takes up to `want` slots. One that the system refuses costs only that slot; throws when it refuses all of them. */
 function grab(want, kind = 'slot', slots = SLOTS) {
   fs.mkdirSync(SLOT_DIR, { recursive: true });
   const taken = [];
-  for (let i = 0; i < slots && taken.length < want; i++) { const f = path.join(SLOT_DIR, `${kind}-${i}`); if (hold(f)) taken.push(f); }
+  let refused = 0, wrong;
+  for (let i = 0; i < slots && taken.length < want; i++) {
+    const f = path.join(SLOT_DIR, `${kind}-${i}`);
+    try { if (hold(f)) taken.push(f); } catch (e) { refused++; wrong = e; }
+  }
+  if (refused === slots) throw wrong;
   return taken;
 }
 
@@ -86,8 +92,10 @@ export async function takeSlots(want, workerGB, log = console.log) {
 }
 
 /** Takes a slot of the graphics card when one is free and the RAM allows an export of `workerGB`. Returns it in a list, for
- *  releaseSlots; the list is empty when there is none. Never waits. */
-export const takeGpuSlot = (workerGB) => workersByRam(freeGB(), workerGB) > 0 ? grab(1, 'gpu', GPU_SLOTS) : [];
+ *  releaseSlots; the list is empty when there is none, since the CPU can draw the video too. Never waits. */
+export function takeGpuSlot(workerGB) {
+  try { return workersByRam(freeGB(), workerGB) > 0 ? grab(1, 'gpu', GPU_SLOTS) : []; } catch { return []; }
+}
 
 /** Gives back the slots in `taken`, and empties it. */
 export function releaseSlots(taken) {
